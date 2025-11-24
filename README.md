@@ -72,7 +72,7 @@ State is mirrored between the in-memory cache, JSON files under `app/session_sto
 ```bash
 git clone https://github.com/yourusername/interview-practice-app.git
 cd interview-practice-app
-chmod +x run.sh run_voice.sh test.sh kill.sh
+chmod +x run_voice.sh test.sh kill.sh
 ```
 
 2. Configure Environment Variables
@@ -84,9 +84,9 @@ Update `.env` with your token (and override realtime model/voice if desired).
 
 3. Run the Application
 ```bash
-./run.sh
+./run_voice.sh
 ```
-The script creates/activates the virtual environment (if missing), installs dependencies, and starts the development server with auto-reload by default. Use `./run_voice.sh` when you want to skip evaluation and jump straight into the realtime coaching flow.
+The script creates/activates the virtual environment (if missing), installs dependencies, confirms realtime voice defaults, and starts the development server with auto-reload by default.
 When the UI loads, upload your resume and either attach a job description file or paste its text directly into the job description field.
 
 4. Install UI testing dependencies (optional, for browser automation)
@@ -96,11 +96,44 @@ pip install -r requirements-dev.txt
 ```
 When running the UI tests, ensure the server is reachable at `http://localhost:8000` (the default). Override `UI_BASE_URL` before invoking `./run_usertests.sh` if you run on a different port.
 
+### One‑Step Bootstrap (Codex‑friendly)
+For a single script that sets up a virtual environment, installs dependencies, and either starts the dev server or runs tests, use `scripts/codex_up.sh`.
+
+Examples
+```bash
+# Install deps into venv and start the server at http://localhost:8000
+scripts/codex_up.sh --start
+
+# Create venv and install only (no server)
+scripts/codex_up.sh --install
+
+# Run the test suite
+scripts/codex_up.sh --tests
+
+# Pre‑generate and cache all voice preview MP3s (requires OPENAI_API_KEY)
+scripts/codex_up.sh --preseed-previews
+```
+
+Options and env vars
+- `--python 3.11` selects a specific Python version if available.
+- `--no-reload` disables uvicorn file watching.
+- `HOST` and `PORT` control bind address (defaults: `0.0.0.0:8000`).
+- `PYTHON_BIN` can point to an explicit interpreter path.
+
+Notes
+- Voice features (realtime + previews) require `OPENAI_API_KEY` in `.env`. If missing, the server still starts but voice endpoints will return 5xx when invoked.
+- Use `scripts/codex_up.sh` in constrained environments or CI. Use `run_voice.sh` for a stricter voice-first workflow that enforces the API key.
+- Voice transcription defaults (browser fallback + metadata display) are now controlled via `.env` instead of runtime toggles:
+  - `VOICE_BROWSER_FALLBACK_DEFAULT` (bool, default `false`) – when `true`, the browser speech-recognition fallback auto-starts during voice sessions.
+  - `VOICE_SHOW_METADATA_DEFAULT` (bool, default `false`) – when `true`, transcript bubbles show timestamp/confidence/source metadata.
+  - These values are injected into `window.APP_CONFIG.voice` so the client respects the server configuration without extra UI toggles.
+
 ## Helper Scripts
-- `./run.sh`: Boots the FastAPI server. Add `--no-reload` to disable auto-reload or `--python 3.11` to select a Python version.
-- `./run_voice.sh`: Same as `run.sh`, but prints realtime voice config details; handy when testing the WebRTC/audio flow exclusively.
+- `./run_voice.sh`: Boots the FastAPI server with realtime voice defaults. Add `--no-reload` to disable auto-reload or `--python 3.11` to prefer a specific Python version.
 - `./test.sh`: Runs the test suite with `pytest -q`. Use `--health` to ping the running server (`http://localhost:8000` by default) after tests, or override the health-check target with `--url <base_url>`.
 - `./run_usertests.sh`: Installs Helium/Selenium UI dependencies from `requirements-dev.txt` and runs the browser smoke tests in `tests/ui/`. Set `UI_BASE_URL` if the app is not on `http://localhost:8000`. The script writes a Markdown summary to `tests/ui/__artifacts__/usertests_report.md` plus raw logs in `usertests.pytest.log`, and now includes the realtime voice scenarios from `tests/ui/test_voice_session_flow.py`. For the end-to-end checklist and heuristics behind these flows, see `docs/helium-ui-testing-plan.md`.
+- `scripts/codex_up.sh`: One‑step venv + install + start/tests (Codex‑friendly).
+- `scripts/install_git_conventions.sh`: Installs a commit template and a pre‑commit guard.
 
 ## Contributor Toolkit
 - `references/` contains the shared refactoring and operational playbooks (`advanced_topics.md`, `best_practices.md`, etc.) so engineers can align on safe cleanup patterns while working in the app.
@@ -109,6 +142,14 @@ When running the UI tests, ensure the server is reachable at `http://localhost:8
 - `templates/` packages code/test scaffolds referenced in the playbook. Use them to spin up new helpers, routers, or focused pytest modules that match the repo style.
 - `tests/api/` and `tests/ui/` provide the baseline regression coverage for session flows and front-end persona defaults. Each module includes high-level docstrings explaining the scenarios they guard.
 
+### Demo Checklist (stage)
+- See `docs/DEMO_STAGE_VOICE_SETTINGS.md` for a short demo with screenshots covering:
+  - Voice settings drawer loading/error/retry
+  - Voice preview fallback
+  - Save + immediate apply to live session
+  - Submit Voice Answer flow
+  - Question rail/drawer and Sessions modal
+
 ## Realtime Voice Interviews
 - Upload your resume and job description to start a session, then click **Start Voice Session** to open a WebRTC call with the `gpt-realtime-mini-2025-10-06` coach.
 - The browser will prompt for microphone access—grant permission so the agent can hear you.
@@ -116,6 +157,33 @@ When running the UI tests, ensure the server is reachable at `http://localhost:8
 - Use **Stop Voice Session** to release the connection, or restart the interview to reset the voice UI.
 - Voice persona system prompts live at `app/prompts/<persona>/voice_system.txt`; edit these files to update realtime instructions per persona.
 - Consult `AGENTS.md` for a full walkthrough of the realtime voice agent pipeline, from persona selection through instruction assembly and transcript persistence.
+
+### Voice Selection & Preview
+- Use the **Voice** dropdown to choose a coach voice and click **Save** to persist it for the session.
+- Click **Preview** to play an MP3 sample of the selected voice. The first request synthesizes the sample with OpenAI TTS and caches it under `app/static/voices/<id>-preview.mp3`; subsequent previews stream from cache.
+- Endpoints involved:
+  - `GET /voices` — returns the catalog of voices
+  - `PATCH /session/{session_id}/voice` — sets the session’s selected voice
+  - `GET /voices/preview/{voice_id}` — returns a cached/synthesized MP3 sample
+- Tip: Pre‑generate all previews for faster UX during development:
+  - `scripts/codex_up.sh --preseed-previews`
+
+### Browser Transcription Fallback
+- The UI exposes a “Browser transcription fallback” toggle (off by default). When server‑side transcription is disabled, you can enable this for local testing.
+- The browser ASR is automatically suppressed while the coach is speaking to prevent echo or misattribution.
+- Finalized duplicate “You” lines are de‑duplicated using simple normalization when both server and browser transcripts are active.
+
+### Input Transcription (speech-to-text)
+Server-side input transcription can be enabled so the candidate’s speech is transcribed within the realtime session and streamed to the UI as text events.
+
+- Env var: `OPENAI_INPUT_TRANSCRIPTION_MODEL`
+  - Default when unset: `gpt-4o-mini-transcribe`
+  - Set to an empty string to disable server-side transcription
+  - Example values:
+    - `OPENAI_INPUT_TRANSCRIPTION_MODEL=gpt-4o-mini-transcribe`
+    - `OPENAI_INPUT_TRANSCRIPTION_MODEL=`
+
+When disabled, you may still use the UI’s “Browser transcription fallback” toggle (if present) for local testing. Changes take effect when starting a new voice session.
 
 ### Voice Turn Detection (VAD) settings
 You can control server-side turn detection behavior via environment variables in `.env`:
@@ -126,6 +194,19 @@ You can control server-side turn detection behavior via environment variables in
 - `OPENAI_TURN_SILENCE_MS` = `500` (milliseconds)
 
 These map to the Realtime session `turn_detection` payload. Set values, restart the server, and start a new voice session to apply.
+
+### Coaching Level
+- The **Coaching Level** control lets you switch between:
+  - `level_1` (Help) — more supportive coaching
+  - `level_2` (Strict) — tougher guidance
+- The selected level is persisted per session and influences both the text agent and realtime voice instructions. Changes emit a telemetry line: `coach.level.change: session=<id> from=<old> to=<new>`.
+
+### Export Transcript
+- Click **Export Transcript** to download a readable text file of the session timeline.
+- Behavior mirrors the UI:
+  - Backfills missing “You” lines using per‑question `voice_transcripts`.
+  - Orders entries by timestamp when available; otherwise by question index and role (You → Coach → System), stable by original order.
+  - Coalesces consecutive “You” lines and preserves the earliest timestamp.
 
 ## Technologies Used
 - FastAPI
@@ -145,7 +226,7 @@ These map to the Realtime session `turn_detection` payload. Set values, restart 
 Distributed under the MIT License. See `LICENSE` for more information.
 
 ## Contact
-Taylor Parsons - taylor.parsons@gmaio.com
+Taylor Parsons - taylor.parsons@gmail.com
 
 
 ---
@@ -344,3 +425,20 @@ Notes
 - The voice session does not use the above per‑task files; it composes a single instruction string from the selected persona plus the top matches from your work‑history store.
 - Voice agent orchestration, including how instructions and session context are assembled, is covered in `AGENTS.md`.
 - Colors indicate interaction type: green for user actions, blue for system processing, amber for UI display, violet for stored data, gold for decision points, and pink for the realtime agent.
+
+### Git Conventions (Commit Template + Pre‑Commit Guard)
+Install once per clone:
+
+```bash
+scripts/install_git_conventions.sh
+```
+
+What you get:
+- Commit template at `.github/commit_template.txt` prompting for Summary, Rationale, Impact, Testing, Notes.
+- Pre‑commit hook that blocks commits that add code without adding at least one comment line in the diff (simple heuristic across `.py`, `.js/.ts/.tsx/.jsx`, `.html`, `.css`).
+
+Bypass (emergencies only):
+
+```bash
+BYPASS_COMMENT_CHECK=1 git commit -m "hotfix: ..."
+```

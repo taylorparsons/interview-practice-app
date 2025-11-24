@@ -5,9 +5,11 @@ import os
 import re
 import textwrap
 from dataclasses import dataclass
-from typing import Dict, List, Any, Optional
+from typing import Any, Dict, List, Optional
 
 from openai import AsyncOpenAI
+
+from app.models.prompts import build_dual_level_prompt
 from app.utils.prompt_loader import load_prompt_template
 
 logger = logging.getLogger(__name__)
@@ -26,6 +28,7 @@ def _normalize_persona_slug(persona: Optional[str]) -> str:
     """Normalize persona input to a lowercase slug with ruthless as default."""
     slug = (persona or "ruthless").strip().lower()
     return slug or "ruthless"
+
 
 def _prompt_helpful() -> str:
     """System prompt content for the Helpful coach persona."""
@@ -154,6 +157,7 @@ def get_coach_prompt(persona: str) -> str:
     """
     return get_voice_system_prompt(persona)
 
+
 @dataclass
 class InterviewAgentConfig:
     """Configuration for InterviewPracticeAgent.
@@ -161,6 +165,7 @@ class InterviewAgentConfig:
     Encapsulates required model credentials, session metadata, and persona
     so the agent constructor avoids a long parameter list.
     """
+
     openai_api_key: str
     openai_model: str
     resume_text: str
@@ -179,13 +184,7 @@ class InterviewPracticeAgent:
     """
 
     def __init__(self, config: InterviewAgentConfig):
-        """Initialize the agent from a configuration object.
-
-        Parameters
-        - config: InterviewAgentConfig with API credentials, resume/JD text,
-          session id, and selected persona.
-        """
-        # Initialize OpenAI client
+        """Initialize the agent from a configuration object."""
         self.client = AsyncOpenAI(api_key=config.openai_api_key)
         self.openai_model = config.openai_model
         self.session_id = config.session_id
@@ -196,15 +195,15 @@ class InterviewPracticeAgent:
 
         # Store interview state
         self.current_question_index = 0
-        self.interview_questions = []
-        self.user_answers = []
-        self.feedback_history = []
+        self.interview_questions: List[str] = []
+        self.user_answers: List[str] = []
+        self.feedback_history: List[Dict[str, Any]] = []
         self.interview_in_progress = False
 
         log_prefix = f"session={config.session_id} " if config.session_id else ""
         self.persona = (config.persona or "ruthless").lower()
         logger.info("%sInitialized Interview Agent with OpenAI model: %s", log_prefix, config.openai_model)
-    
+
     async def generate_interview_questions(self, num_questions: int = 5) -> List[str]:
         """Generate interview questions based on resume and job description."""
         system_prompt = load_prompt_template(self.persona, "questions", "system") or get_coach_prompt(self.persona)
@@ -219,47 +218,36 @@ class InterviewPracticeAgent:
             job_description_text=self.job_description_text,
             num_questions=num_questions,
         )
-        
-        # Generate questions using the ChatGPT API
+
         response = await self.client.chat.completions.create(
             model=self.openai_model,
             messages=[
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt}
+                {"role": "user", "content": user_prompt},
             ],
             temperature=0.1,
         )
-        
-        content = response.choices[0].message.content
+
+        content = response.choices[0].message.content or ""
         logger.debug("Raw interview question response: %s", content)
-        
-        # Extract and parse the questions
+
         try:
-            # Try to directly parse the response as JSON
             questions_data = json.loads(content)
-            
-            # Handle both array of strings and array of objects
-            questions = []
+            questions: List[str] = []
             for item in questions_data:
                 if isinstance(item, str):
                     questions.append(item)
                 elif isinstance(item, dict) and "question" in item:
                     questions.append(item["question"])
                 else:
-                    # If we can't parse it properly, just use the string representation
                     questions.append(str(item))
-                    
         except json.JSONDecodeError:
-            # If direct parsing fails, extract the JSON part
             try:
-                # Look for JSON array in the response
-                start_idx = content.find('[')
-                end_idx = content.rfind(']') + 1
+                start_idx = content.find("[")
+                end_idx = content.rfind("]") + 1
                 if start_idx >= 0 and end_idx > start_idx:
                     questions_json = content[start_idx:end_idx]
                     questions_data = json.loads(questions_json)
-                    
-                    # Handle both array of strings and array of objects
                     questions = []
                     for item in questions_data:
                         if isinstance(item, str):
@@ -267,28 +255,32 @@ class InterviewPracticeAgent:
                         elif isinstance(item, dict) and "question" in item:
                             questions.append(item["question"])
                         else:
-                            # If we can't parse it properly, just use the string representation
                             questions.append(str(item))
                 else:
-                    # If no JSON array is found, split by newlines and clean up
-                    questions = [q.strip() for q in content.split('\n') if q.strip()]
+                    questions = [q.strip() for q in content.split("\n") if q.strip()]
             except Exception:
-                # Fallback if all parsing attempts fail
                 logger.exception("Error parsing questions from model response")
                 questions = [content]
-        
+
         logger.debug("Parsed interview questions: %s", questions)
         self.interview_questions = questions
         return questions
-    
-    async def evaluate_answer(self, question: str, answer: str, voice_transcript: Optional[str] = None) -> Dict[str, Any]:
+
+    async def evaluate_answer(
+        self,
+        question: str,
+        answer: str,
+        voice_transcript: Optional[str] = None,
+        *,
+        level: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """Evaluate candidate's answer to an interview question."""
-        system_prompt = load_prompt_template(self.persona, "evaluation", "system") or (
-            f"{get_coach_prompt(self.persona)}\n\n"
-            "Evaluate the candidate's answer to the interview question. Return a strict JSON object with keys:\n"
-            "- score (1-10), strengths [..], weaknesses [..], feedback (actionable), why_asked (competency), example_improvement (concise improved answer)."
+        level = level or "level_1"
+        system_prompt = (
+            load_prompt_template(self.persona, "evaluation", "system")
+            or build_dual_level_prompt(level)
         )
-        
+
         vt = (voice_transcript or "").strip()
         user_tpl = load_prompt_template(self.persona, "evaluation", "user") or (
             "Interview Question: {question}\n\n"
@@ -298,74 +290,72 @@ class InterviewPracticeAgent:
         )
         vt_block = f"Voice Transcript (if any):\n{vt}\n\n" if vt else ""
         user_prompt = user_tpl.format(question=question, answer=answer, voice_transcript_block=vt_block)
-        
-        logger.info("Evaluating answer for question: %s", question)
-        
-        # Generate evaluation using ChatGPT API
+
+        logger.info("Evaluating answer for question: %s (level=%s)", question, level)
+
         response = await self.client.chat.completions.create(
             model=self.openai_model,
             messages=[
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt}
+                {"role": "user", "content": user_prompt},
             ],
             temperature=0.1,
         )
-        
-        # Extract and parse the evaluation
-        content = response.choices[0].message.content
+
+        content = response.choices[0].message.content or ""
+        text = content.strip()
         logger.debug("Raw evaluation response: %s", content)
-        
-        try:
-            # Try to directly parse the JSON
-            evaluation = json.loads(content)
-            logger.debug("Successfully parsed evaluation JSON: %s", evaluation)
-            
-            # Ensure all required fields are present
-            required_fields = ["score", "strengths", "weaknesses", "feedback", "example_improvement", "why_asked"]
-            missing_fields = [field for field in required_fields if field not in evaluation]
-            
-            if missing_fields:
-                logger.warning("Missing fields in evaluation response: %s", missing_fields)
-                # Add default values for missing fields
-                for field in missing_fields:
-                    if field == "score":
-                        evaluation[field] = 5
-                    elif field in ["strengths", "weaknesses"]:
-                        evaluation[field] = [f"No {field} provided"]
-                    else:
-                        evaluation[field] = f"No {field.replace('_', ' ')} provided"
-                
-        except json.JSONDecodeError as e:
-            logger.exception("Error parsing evaluation JSON")
-            
-            # Try to extract JSON from the text
+
+        if not text:
+            logger.warning("Empty evaluation response from model; using fallback")
+            evaluation: Dict[str, Any] = {
+                "score": 5,
+                "strengths": ["No structured feedback provided"],
+                "weaknesses": ["No structured feedback provided"],
+                "feedback": "",
+                "example_improvement": "N/A",
+                "why_asked": "",
+            }
+        else:
             try:
-                # Look for JSON-like structure in the response
-                match = re.search(r'\{.*\}', content, re.DOTALL)
-                if match:
-                    json_str = match.group(0)
-                    logger.debug("Extracted JSON string: %s", json_str)
-                    evaluation = json.loads(json_str)
-                    logger.debug("Successfully parsed extracted JSON: %s", evaluation)
+                if text.startswith("{") or text.startswith("["):
+                    evaluation = json.loads(text)
                 else:
-                    raise ValueError("No JSON structure found in response")
-            except Exception as e2:
-                logger.exception("Error extracting JSON when parsing evaluation response")
-                # Fallback to text response
-                evaluation = {
-                    "score": 5,
-                    "strengths": ["Unable to parse structured feedback"],
-                    "weaknesses": ["Unable to parse structured feedback"],
-                    "feedback": content,
-                    "example_improvement": "N/A"
-                }
-                logger.info("Using fallback evaluation: %s", evaluation)
-        
-        # Store feedback in history
+                    raise json.JSONDecodeError("Not JSON start", text, 0)
+
+                required_fields = ["score", "strengths", "weaknesses", "feedback", "example_improvement", "why_asked"]
+                missing_fields = [field for field in required_fields if field not in evaluation]
+                if missing_fields:
+                    logger.warning("Missing fields in evaluation response: %s", missing_fields)
+                    for field in missing_fields:
+                        if field == "score":
+                            evaluation[field] = 5
+                        elif field in ["strengths", "weaknesses"]:
+                            evaluation[field] = [f"No {field} provided"]
+                        else:
+                            evaluation[field] = f"No {field.replace('_', ' ')} provided"
+            except json.JSONDecodeError:
+                logger.warning("Evaluation response not valid JSON; attempting extraction")
+                try:
+                    match = re.search(r"\{.*\}", text, re.DOTALL)
+                    if match:
+                        evaluation = json.loads(match.group(0))
+                    else:
+                        raise ValueError("No JSON object found")
+                except Exception:
+                    evaluation = {
+                        "score": 5,
+                        "strengths": ["Unable to parse structured feedback"],
+                        "weaknesses": ["Unable to parse structured feedback"],
+                        "feedback": text,
+                        "example_improvement": "N/A",
+                        "why_asked": "",
+                    }
+                    logger.info("Using fallback evaluation (text only)")
+
         self.feedback_history.append(evaluation)
-        
         return evaluation
-    
+
     async def generate_example_answer(self, question: str) -> str:
         """Generate an example good answer to an interview question."""
         base_prompt = get_coach_prompt(self.persona)
@@ -391,19 +381,18 @@ class InterviewPracticeAgent:
             resume_text=self.resume_text,
             job_description_text=self.job_description_text,
         )
-        
-        # Generate example answer using the ChatGPT API
+
         response = await self.client.chat.completions.create(
             model=self.openai_model,
             messages=[
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt}
+                {"role": "user", "content": user_prompt},
             ],
             temperature=0.1,
         )
-        
+
         return response.choices[0].message.content
-    
+
     async def start(self) -> None:
         """Initialize the interview agent (placeholder for backward compatibility)."""
         logger.info("Interview Practice Agent ready with OpenAI backend only")
@@ -411,19 +400,19 @@ class InterviewPracticeAgent:
     async def send_message(self, participant, message):
         """Send a message to a participant (simplified implementation)."""
         logger.debug("[AGENT] Sending message to participant: %s", message)
-        
+
     async def send_audio(self, participant, text):
         """Send audio to a participant (simplified implementation)."""
         logger.debug("[AGENT] Converting to audio and sending: %s", text)
-    
+
     async def process_interview_question(self, participant, question_index):
         """Process an interview question (simplified implementation)."""
         logger.debug("[AGENT] Processing interview question %s", question_index)
-    
+
     async def process_answer_evaluation(self, participant, question, answer):
         """Process answer evaluation (simplified implementation)."""
         logger.debug("[AGENT] Evaluating answer for question: %s", question)
-        
+
     async def process_interview_summary(self, participant):
         """Process interview summary (simplified implementation)."""
         logger.debug("[AGENT] Generating interview summary")

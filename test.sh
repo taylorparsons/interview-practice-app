@@ -32,8 +32,8 @@ if ! command -v pytest >/dev/null 2>&1; then
   pip install pytest >/dev/null
 fi
 
-echo "Running tests..."
-pytest -q || { echo "Tests failed" >&2; exit 1; }
+echo "Running tests with verbose output..."
+pytest -vv --maxfail=1 --durations=5 || { echo "Tests failed" >&2; exit 1; }
 
 if [[ "$DO_HEALTH" -eq 1 ]]; then
   echo "Health check: ${BASE_URL}/"
@@ -42,9 +42,8 @@ if [[ "$DO_HEALTH" -eq 1 ]]; then
   STATUS=$?
   set -e
   if [[ $STATUS -ne 0 ]]; then
-    echo "Health check failed. Is the server running? Try: ./run.sh" >&2
+    echo "Health check failed. Is the server running? Try: ./run_voice.sh" >&2
     exit 1
   fi
   echo "Health check passed."
 fi
-

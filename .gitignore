@@ -38,6 +38,7 @@ logs/
 # Project config module (safe defaults, no secrets)
 !app/config.py
 config.py
+!app/config.py
 
 # Persisted sessions
 app/session_store/

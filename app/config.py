@@ -14,7 +14,7 @@ from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-# Auto-load .env so `uvicorn app.main:app` works without sourcing.
+# Load .env automatically so `uvicorn app.main:app` works without sourcing.
 load_dotenv(BASE_DIR / ".env")
 
 
@@ -34,33 +34,29 @@ def _parse_extensions(value: str | None, default: Set[str]) -> Set[str]:
     return items or default
 
 
-# Core OpenAI config
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
 OPENAI_EMBEDDING_MODEL = os.getenv("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small").strip()
 
-# Realtime voice defaults
 OPENAI_REALTIME_MODEL = os.getenv("OPENAI_REALTIME_MODEL", "gpt-realtime-mini-2025-10-06").strip()
 OPENAI_REALTIME_VOICE = os.getenv("OPENAI_REALTIME_VOICE", "verse").strip()
 OPENAI_REALTIME_URL = os.getenv("OPENAI_REALTIME_URL", "https://api.openai.com/v1/realtime").strip()
 
-# Server-side VAD defaults
 OPENAI_TURN_DETECTION = os.getenv("OPENAI_TURN_DETECTION", "server_vad").strip()
 OPENAI_TURN_THRESHOLD = os.getenv("OPENAI_TURN_THRESHOLD", "0.5").strip()
 OPENAI_TURN_PREFIX_MS = os.getenv("OPENAI_TURN_PREFIX_MS", "300").strip()
 OPENAI_TURN_SILENCE_MS = os.getenv("OPENAI_TURN_SILENCE_MS", "500").strip()
 
-# Optional: server-side input audio transcription for realtime
+# Optional: enable server-side input audio transcription for realtime WebRTC
+# Defaults to a lightweight transcribe model; set to empty to disable.
 OPENAI_INPUT_TRANSCRIPTION_MODEL = os.getenv("OPENAI_INPUT_TRANSCRIPTION_MODEL", "gpt-4o-mini-transcribe").strip()
 
-# Uploads and file handling
 UPLOAD_FOLDER = _resolve_upload_dir(os.getenv("UPLOAD_FOLDER"))
 ALLOWED_EXTENSIONS = _parse_extensions(os.getenv("ALLOWED_EXTENSIONS"), {"pdf", "doc", "docx", "txt"})
 
-# Knowledge store locations
+# Knowledge store locations (FAISS + metadata)
 KNOWLEDGE_STORE_DIR = (BASE_DIR / "app" / "knowledge_store").resolve()
 WORK_HISTORY_STORE_FILE = KNOWLEDGE_STORE_DIR / "work_history.json"
-
 
 __all__ = [
     "BASE_DIR",

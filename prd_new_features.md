@@ -156,10 +156,58 @@ Outcome: Structured artifact for deliberate practice.
 
 ---
 
+## Technical Design Updates (MVP)
+
+### MVP 1 — Dual-Sided Voice Transcripts
+- **Existing**: The realtime pipeline only persists coach utterances returned from OpenAI, writing them into session JSON via the `InterviewPracticeAgent`. Candidate speech streams directly to OpenAI with no transcription callback.
+- **Additions**: Enable server-side input transcription by including `input_audio_transcription: { model: OPENAI_INPUT_TRANSCRIPTION_MODEL }` when creating the realtime session. Emit interim/final text packets for both roles over the existing channel. FastAPI handlers append `{role, text, timestamp, question_index}` objects to `voice_messages`, mirroring coach entries. The timeline UI renders candidate transcripts immediately without waiting for session save to avoid UI lag. Include a browser transcription fallback toggle for environments where server-side transcription is disabled.
+- **UI/UX**: Add a microphone activity indicator with states `idle`, `listening`, `speaking`, `muted`, and `unsupported` using Web Audio; add a “Show transcript metadata” toggle for debugging; provide an “Export Transcript” action to download the current session transcript (JSON/plain text) prior to full PDF support.
+- **Rationale**: Keeping transcription in the same realtime session avoids new third-party services, minimizes latency (<150 ms target), and lets us reuse the existing session persistence codepath with only additive schema fields.
+- **Acceptance**: GIVEN a voice practice session is in progress with a connected microphone WHEN the candidate speaks THEN the timeline shows their transcript alongside the coach within 150 ms and the session JSON stores the utterance with role `candidate`. GIVEN identical text content is produced by both roles WHEN messages are persisted THEN roles remain distinct (candidate vs coach) without cross-assignment. GIVEN the mic is blocked or permission denied WHEN starting a session THEN the UI surfaces a `muted` indicator and helpful guidance.
+
+### MVP 2 — Coach Formatting Preservation
+- **Existing**: Coach feedback is flattened to plain paragraphs before storage/rendering, dropping Markdown structure provided by the model.
+- **Additions**: Allow the agent to emit Markdown-formatted guidance, store it verbatim in `voice_messages`, and render it with a shared Markdown → sanitized HTML renderer (python-markdown + bleach). Timeline cards and exports will consume the sanitized HTML while keeping the raw Markdown in session JSON for reuse.
+- **Rationale**: Markdown balances expressiveness and safety, keeps storage compact, and aligns with how typed feedback is already generated, reducing incremental complexity.
+- **Acceptance**: GIVEN the coach sends Markdown-formatted feedback (e.g., bullet lists) WHEN the UI renders the message or an export is generated THEN the visible output preserves list structure while the stored session data retains the original Markdown text.
+
+### MVP 3 — Practice Again for Voice/Text Sessions
+- **Existing**: Practice Again leverages a text-only flow that clones question lists but lives outside the voice session state machine.
+- **Additions**: Introduce `practice_history` entries recording `{completed_at, question_ids, model_id, voice_id}` per run. Add `POST /sessions/{id}/practice-again` that snapshots the current template, optionally merges user-supplied questions, clears answer/transcript fields, and persists a new run ID. Frontend updates the summary screen with a modal fed by this endpoint.
+- **Rationale**: Persisting run metadata keeps the implementation additive (no destructive migrations) and enables future analytics on reuse while ensuring voice and text share the same reset semantics.
+- **Acceptance**: GIVEN a session where all questions are completed WHEN the user chooses Practice Again with either reuse or add-questions THEN the system creates a new run with cleared answers/transcripts, records the prior run in `practice_history`, and surfaces the first question of the new run.
+
+### MVP 4 — Runtime Model Selection
+- **Existing**: The agent reads a global `settings.py` constant for model choice; effort/verbosity are hard-coded heuristics.
+- **Additions**: Add `voice_settings.model_id`, `thinking_effort`, and `verbosity` to session state with defaults (`gpt-4o-mini`, `medium`, `balanced`). Expose `PATCH /sessions/{id}/settings` validating against the approved model matrix. The InterviewPracticeAgent watches for changes and applies them to the next outgoing prompt (no retroactive re-processing) by updating the realtime session parameters. UI includes a settings drawer that persists selection and shows a toast noting “applies to upcoming questions.”
+- **Rationale**: A session-scoped settings document keeps behavior predictable across reconnects and maintains isolation between concurrent sessions, while deferring application until the next prompt avoids mid-stream transcript mismatches.
+- **Acceptance**: GIVEN a session is active and the user selects a new model/effort/verbosity combination WHEN they save the change THEN the selection persists to `voice_settings`, a confirmation appears stating the change affects upcoming questions, and the next prompt uses the new configuration while previous transcripts remain unchanged.
+
+### MVP 5 — Voice Selection with Preview
+- **Existing**: Voice ID is fixed in config and shared across users.
+- **Additions**:
+  - Catalog: `voice_catalog.json` with `{ id, label, preview_url }`, served via `GET /voices`.
+  - Session setting: `voice_settings.voice_id`; included in realtime session creation so new prompts use the selected voice.
+  - Preview endpoint: `GET /voices/preview/{voice_id}`. If `app/static/voices/{id}-preview.mp3` exists, serve it directly. Otherwise synthesize a short sample via OpenAI TTS (`gpt-4o-mini-tts`), cache to disk, and return `audio/mpeg`.
+  - UI: dropdown fed by `/voices`, Preview button plays `preview_url` in an `<audio>` element, shows a loading spinner, disables Start/Voice controls during generation/play, restores on end/error, and does not affect the current live session.
+- **Rationale**: Server-side preview caching guarantees consistent previews and eliminates repeated TTS calls. The UI stays simple and responsive while avoiding mid-session voice changes.
+- **Acceptance**: GIVEN the user opens the voice selector WHEN they click Preview THEN audio plays and controls show a loading state without interrupting any active session; WHEN they click Save THEN `/session/{id}/voice` persists the `voice_id` and the next session start uses it.
+
+### MVP 6 — PDF Study Guide Export
+- **Existing**: No export path; the server only serves HTML/timeline responses.
+- **Additions**: Implement `POST /sessions/{id}/exports/pdf` that enqueues a FastAPI `BackgroundTasks` job to render a Jinja2 template into HTML, pipe it through WeasyPrint, and stream the resulting PDF to the user while caching metadata in `pdf_exports`. Temporary files live under `app/uploads/tmp` and are cleaned after download. Timeline data, transcripts, and takeaways are injected via the same serializer used for the web UI to guarantee parity.
+- **Rationale**: Using WeasyPrint keeps the stack pure-Python, avoiding external services and satisfying the privacy constraint. BackgroundTasks prevents blocking the main request while staying simpler than introducing a new worker process for the MVP.
+- **Acceptance**: GIVEN a completed session with transcripts and evaluations WHEN the user requests an export THEN the API responds within 5 seconds with a downloadable PDF that includes questions, candidate/coach messages, feedback, and takeaways, and `pdf_exports` logs the generated artifact.
+
+#### Configuration
+- `OPENAI_INPUT_TRANSCRIPTION_MODEL` (optional): sets the OpenAI model used for server-side speech-to-text during realtime WebRTC sessions. Default: `gpt-4o-mini-transcribe`. Set to empty to disable server-side transcription (the browser fallback toggle may be used for local testing).
+
+---
+
 ## Data Requirements
 
 ### Session Schema Additions
-- `voice_messages`: ordered list of `{ role, text, timestamp, stream? }`.
+- `voice_messages`: ordered list of `{ role, text, timestamp, question_index, stream? }`.
 - `voice_settings`: `{ voice_id, model_id, thinking_effort, verbosity }`.
 - `practice_history`: timestamps of completed runs and question lists.
 - `pdf_exports`: metadata on generated exports (optional caching).
@@ -218,10 +266,11 @@ Design Principles:
 3. Maintain accessibility (labels, keyboard navigation, ARIA roles).
 
 UI Requirements:
-1. Voice timeline component with role badges, timestamps, and preserved spacing.
+1. Voice timeline component with role badges, timestamps, preserved spacing, and a mic activity indicator.
 2. Model/voice selector panel with dropdowns and audio preview buttons.
 3. Practice Again modal/wizard offering reuse or add-questions path.
 4. PDF export CTA in summary section with progress feedback.
+5. Transcript export control within the voice section to download JSON/plain-text transcripts.
 
 Sample UX Flows:
 - Voice Review Flow: finish session → timeline updates → export PDF.
@@ -293,4 +342,5 @@ Document Control:
 - Author: Interview Practice App Team (Taylor Parsons)
 - Reviewers: Engineering, Design, Product
 - Approval Required: Yes (Product Lead)
-- Version History: v0.1 (2025-10-09) — Initial draft covering voice, practice, export, and customization enhancements.
+ - Version History: v0.1 (2025-10-09) — Initial draft covering voice, practice, export, and customization enhancements.
+ - Version History: v0.2 (2025-10-10) — Add server-side input transcription configuration, mic activity indicator, browser ASR fallback toggle, transcript export action, and role-fidelity acceptance.

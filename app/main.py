@@ -6,8 +6,9 @@ import uuid
 from pathlib import Path
 from datetime import datetime
 from typing import List, Dict, Any, Optional
+from functools import lru_cache
 from fastapi import FastAPI, File, UploadFile, Form, HTTPException, Depends, BackgroundTasks
-from fastapi.responses import JSONResponse, HTMLResponse
+from fastapi.responses import JSONResponse, HTMLResponse, StreamingResponse, FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
@@ -21,17 +22,13 @@ from app.config import (
     OPENAI_API_KEY, OPENAI_MODEL, OPENAI_REALTIME_MODEL,
     OPENAI_REALTIME_VOICE, OPENAI_REALTIME_URL,
     OPENAI_TURN_DETECTION, OPENAI_TURN_THRESHOLD, OPENAI_TURN_PREFIX_MS, OPENAI_TURN_SILENCE_MS,
+    OPENAI_INPUT_TRANSCRIPTION_MODEL,
     UPLOAD_FOLDER, ALLOWED_EXTENSIONS,
     KNOWLEDGE_STORE_DIR, WORK_HISTORY_STORE_FILE,
     OPENAI_INPUT_TRANSCRIPTION_MODEL,
 )
 from app.utils.document_processor import allowed_file, save_uploaded_file, save_text_as_file, process_documents
-from app.models.interview_agent import (
-    InterviewPracticeAgent,
-    InterviewAgentConfig,
-    get_base_coach_prompt,
-    get_voice_system_prompt,
-)
+from app.models.interview_agent import InterviewPracticeAgent, get_base_coach_prompt, get_coach_prompt
 from app.logging_config import setup_logging
 from app.logging_context import session_id_var
 from app.middleware.request_logging import RequestLoggingMiddleware
@@ -163,14 +160,33 @@ def _get_session(session_id: str) -> Dict[str, Any]:
     """Retrieve a session from memory or disk, raising 404 when missing."""
     session = active_sessions.get(session_id)
     if session is not None:
-        return session
+        return _ensure_session_defaults(session)
 
     stored = load_persisted_session(session_id)
     if stored is None:
         raise HTTPException(status_code=404, detail="Session not found")
 
-    active_sessions[session_id] = stored
-    return stored
+    session = _ensure_session_defaults(stored)
+    active_sessions[session_id] = session
+    return session
+
+
+def _ensure_session_defaults(session: Dict[str, Any]) -> Dict[str, Any]:
+    """Populate expected session collections when missing."""
+    if "voice_transcripts" not in session or session["voice_transcripts"] is None:
+        session["voice_transcripts"] = {}
+    if "voice_agent_text" not in session or session["voice_agent_text"] is None:
+        session["voice_agent_text"] = {}
+    if "voice_messages" not in session or session["voice_messages"] is None:
+        session["voice_messages"] = []
+    if "voice_settings" not in session or session["voice_settings"] is None:
+        session["voice_settings"] = {}
+    # Default the coaching persona to the easier (supportive) mode when
+    # missing. This value is persisted per-session and can be changed by the UI
+    # via PATCH /session/{id}/coach-level.
+    if "coach_level" not in session or not session.get("coach_level"):
+        session["coach_level"] = "level_1"
+    return session
 
 
 def _persist_session_state(session_id: str, session: Dict[str, Any]) -> None:
@@ -314,6 +330,12 @@ class VoiceSessionResponse(BaseModel):
     expires_at: Optional[int] = None
 
 
+class VoiceDescriptor(BaseModel):
+    id: str
+    label: str
+    preview_url: Optional[str] = None
+
+
 class SessionListItem(BaseModel):
     """Summary metadata describing a saved interview session."""
     id: str
@@ -342,36 +364,6 @@ class SaveAgentTextRequest(BaseModel):
     text: str
 
 
-# Work history / knowledge store models
-class WorkHistoryChunk(BaseModel):
-    """Single chunk of text plus optional metadata destined for the knowledge store."""
-    text: str
-    metadata: Optional[Dict[str, Any]] = None
-
-
-class WorkHistoryAddRequest(BaseModel):
-    """Request wrapper for adding multiple knowledge store chunks at once."""
-    chunks: List[WorkHistoryChunk]
-
-
-class WorkHistoryImportPathRequest(BaseModel):
-    """Request describing a filesystem path whose contents should be ingested."""
-    path: str
-
-
-class MemorizeTranscriptRequest(BaseModel):
-    """Request body for storing a transcript or its summary in the knowledge store."""
-    question_index: Optional[int] = None
-    text: Optional[str] = None
-    metadata: Optional[Dict[str, Any]] = None
-    summarize: bool = False
-
-
-class SetCoachPersonaRequest(BaseModel):
-    """Request model for updating the active coach persona of a session."""
-    persona: str
-
-
 # Routes
 @app.get("/", response_class=HTMLResponse)
 async def get_index(request: Request):
@@ -389,10 +381,25 @@ async def upload_documents(
     if not allowed_file(resume.filename):
         raise HTTPException(status_code=400, detail="Invalid resume file format")
 
-    job_description_text = job_description_text or ""
+    # Normalize job description inputs
+    job_description_text = (job_description_text or "").strip()
+
+    # Some browsers submit an empty file field for job_description even when
+    # the user only pastes text. Treat an empty filename as no file.
+    if job_description is not None:
+        try:
+            filename = (job_description.filename or "").strip()
+        except Exception:
+            filename = ""
+        if not filename:
+            job_description = None
+
+    # Prefer pasted text when both a file and text are provided.
+    if job_description is not None and job_description_text:
+        job_description = None
 
     # Ensure either a file or text was provided for the job description
-    if job_description is None and not job_description_text.strip():
+    if job_description is None and not job_description_text:
         raise HTTPException(
             status_code=400,
             detail="Provide a job description file or paste the job description text.",
@@ -444,6 +451,11 @@ async def upload_documents(
         "current_question_index": 0,
         "created_at": datetime.utcnow().isoformat() + "Z",
         "updated_at": datetime.utcnow().isoformat() + "Z",
+        "voice_transcripts": {},
+        "voice_agent_text": {},
+        "voice_messages": [],
+        # Store the UI-selectable coach level; default to level_1 (Help).
+        "coach_level": "level_1",
     }
 
     _persist_session_state(session_id, session_data)
@@ -575,7 +587,12 @@ async def evaluate_answer(request: EvaluateAnswerRequest):
                 answer_chars=len(request.answer or ""),
                 transcript_present=bool(transcript_text and transcript_text.strip()),
             )
-            evaluation = await agent.evaluate_answer(request.question, request.answer, transcript_text)
+            evaluation = await agent.evaluate_answer(
+                request.question,
+                request.answer,
+                transcript_text,
+                level=session.get("coach_level") or "level_2",
+            )
 
             if "answers" not in session:
                 session["answers"] = []
@@ -766,6 +783,10 @@ async def get_session_status(session_id: str):
         "voice_user_text": session.get("voice_user_text", {}),
         "per_question": session.get("per_question", []),
         "voice_agent_text": session.get("voice_agent_text", {}),
+        "voice_messages": session.get("voice_messages", []),
+        "voice_settings": session.get("voice_settings", {}),
+        # Expose the current coach level to hydrate the UI selector.
+        "coach_level": session.get("coach_level", "level_1"),
     }
 
 
@@ -850,6 +871,78 @@ async def save_voice_agent_text(session_id: str, payload: SaveAgentTextRequest):
         preview=preview or None,
     )
     return {"ok": True}
+
+
+@app.post("/session/{session_id}/voice-messages")
+async def append_voice_message(session_id: str, payload: VoiceMessagePayload):
+    """Append a realtime voice message (candidate or coach) to session history."""
+    session = _get_session(session_id)
+
+    text = (payload.text or "").strip()
+    if not text:
+        return {"ok": False, "reason": "empty_text"}
+
+    role_raw = (payload.role or "system").strip().lower()
+    role_map = {
+        "user": "candidate",
+        "candidate": "candidate",
+        "coach": "coach",
+        "assistant": "coach",
+        "agent": "coach",
+        "system": "system",
+    }
+    normalized_role = role_map.get(role_raw, role_raw or "system")
+
+    entry: Dict[str, Any] = {
+        "role": normalized_role,
+        "text": text,
+        "timestamp": payload.timestamp or datetime.utcnow().isoformat() + "Z",
+    }
+    if payload.stream is not None:
+        entry["stream"] = bool(payload.stream)
+    if payload.question_index is not None:
+        entry["question_index"] = payload.question_index
+
+    messages = session.get("voice_messages") or []
+    messages.append(entry)
+    session["voice_messages"] = messages
+
+    q_index = payload.question_index
+    if q_index is not None:
+        key = str(q_index)
+        if normalized_role == "candidate":
+            vt = session.get("voice_transcripts") or {}
+            existing = (vt.get(key) or "").strip()
+            vt[key] = f"{existing}\n{text}".strip() if existing else text
+            session["voice_transcripts"] = vt
+        elif normalized_role == "coach":
+            vat = session.get("voice_agent_text") or {}
+            existing = (vat.get(key) or "").strip()
+            vat[key] = f"{existing}\n{text}".strip() if existing else text
+            session["voice_agent_text"] = vat
+
+    _persist_session_state(session_id, session)
+    candidate_count = sum(1 for m in messages if m.get("role") == "candidate")
+    coach_count = sum(1 for m in messages if m.get("role") == "coach")
+    completeness = bool(candidate_count and coach_count)
+    logger.info(
+        "voice.transcript.metric: session=%s role=%s idx=%s total=%s candidate_count=%s coach_count=%s complete=%s",
+        session_id,
+        normalized_role,
+        q_index,
+        len(messages),
+        candidate_count,
+        coach_count,
+        completeness,
+    )
+    logger.debug(
+        "voice.message.appended: session=%s role=%s idx=%s total=%s",
+        session_id,
+        normalized_role,
+        q_index,
+        len(messages),
+    )
+    return {"ok": True, "index": len(messages) - 1}
 
 
 @app.get("/session/{session_id}/voice-transcript/export")
@@ -1257,15 +1350,18 @@ def _build_voice_instructions(session_id: str, session: Dict[str, Any], agent_na
     Prepends the same system-level coach persona used by the text agent to
     keep behavior consistent across text and voice.
     """
-    first_question, question_bullets = _voice_question_plan(session)
-    resume_excerpt, job_desc_excerpt = _voice_document_excerpts(session)
-    persona_slug = _voice_persona_slug(session, persona)
-    base_prompt = get_voice_system_prompt(persona_slug)
-    name_line = _voice_agent_name_line(agent_name)
+    questions: List[str] = session.get("questions") or []
+    first_question = questions[0] if questions else "Tell me about yourself."
+    question_bullets = "\n".join(f"- {q}" for q in questions[:5]) or "- Ask situational and behavioral questions tailored to the role."
+    resume_excerpt = _truncate_text(session.get("resume_text", ""), 1500)
+    job_desc_excerpt = _truncate_text(session.get("job_desc_text", ""), 1500)
 
-    query = first_question or "Interview practice"
-    snippets = _collect_work_history_snippets(session_id, query)
-    snippets_block = "\n".join(snippets) if snippets else "- (No stored work-history snippets found)"
+    persona_slug = _voice_persona_slug(session, persona)
+    name_line = _voice_agent_name_line(agent_name or session.get("agent_name"))
+    snippets = _collect_work_history_snippets(session_id, first_question)
+    snippets_block = "\n".join(snippets) if snippets else "- (none captured yet; say \"remember that\" to save snippets)"
+
+    base_prompt = get_coach_prompt(persona_slug)
 
     instructions = f"""
 {base_prompt}
@@ -1296,6 +1392,24 @@ If the candidate says a phrase like "remember that" or "please remember this", b
     return textwrap.dedent(instructions).strip()
 
 
+@app.patch("/session/{session_id}/coach-level")
+async def set_coach_level(session_id: str, payload: SetCoachLevelRequest):
+    """Update the coaching level used by prompts and realtime instructions."""
+    session = _get_session(session_id)
+    level = (payload.level or "").strip().lower()
+    if level not in {"level_1", "level_2"}:
+        raise HTTPException(status_code=400, detail="Invalid level; use level_1 or level_2")
+    old = session.get("coach_level") or "level_1"
+    session["coach_level"] = level
+    _persist_session_state(session_id, session)
+    # Emit structured info for telemetry and auditing of coach-level changes
+    try:
+        logger.info("coach.level.change: session=%s from=%s to=%s", session_id, old, level)
+    except Exception:
+        pass
+    return {"ok": True, "level": level}
+
+
 @app.post("/voice/session", response_model=VoiceSessionResponse)
 async def create_voice_session(request: VoiceSessionRequest):
     if not OPENAI_API_KEY:
@@ -1303,19 +1417,11 @@ async def create_voice_session(request: VoiceSessionRequest):
 
     session = _get_session(request.session_id)
     voice_name = request.voice or OPENAI_REALTIME_VOICE
-    persona = (request.persona or session.get("coach_persona") or "discovery").lower()
-    instructions = _build_voice_instructions(request.session_id, session, request.agent_name, persona)
-    try:
-        session_id_var.set(request.session_id)
-    except Exception:
-        pass
-    log_event(
-        "voice.session.create.start",
-        session_id=request.session_id,
-        persona=persona,
-        voice=voice_name,
+    instructions = _build_voice_instructions(
+        request.session_id,
+        session,
         agent_name=request.agent_name or session.get("agent_name"),
-        coach=_coach_display_name(persona),
+        persona=request.persona or session.get("coach_persona"),
     )
 
     payload: Dict[str, Any] = {
@@ -1331,6 +1437,10 @@ async def create_voice_session(request: VoiceSessionRequest):
             "model": transcription_model,
             "language": "en",
         }
+
+    # Enable server-side speech-to-text so user utterances arrive as transcript events
+    if OPENAI_INPUT_TRANSCRIPTION_MODEL:
+        payload["input_audio_transcription"] = {"model": OPENAI_INPUT_TRANSCRIPTION_MODEL}
 
     # Optional server-side VAD (turn detection) configuration
     try:
@@ -1417,6 +1527,159 @@ async def create_voice_session(request: VoiceSessionRequest):
         url=OPENAI_REALTIME_URL,
         expires_at=data.get("expires_at"),
     )
+
+
+@lru_cache(maxsize=4)
+def _load_voice_catalog(_version: float) -> List[Dict[str, Any]]:
+    """Load static voice catalog from JSON file.
+
+    The `_version` parameter should pass the file's last-modified time so that
+    updates to `voice_catalog.json` are reflected without restarting the server
+    and without permanently disabling caching.
+    """
+    path = os.path.join(os.path.dirname(__file__), "voice_catalog.json")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            import json as _json
+
+            data = _json.load(f)
+            if isinstance(data, list):
+                return data
+    except Exception:
+        logger.exception("Failed to load voice catalog from %s", path)
+    return []
+
+
+@app.get("/voices", response_model=List[VoiceDescriptor])
+async def list_voices():
+    """Return the available voice catalog for selection and preview.
+
+    Includes a lightweight cache that invalidates when the JSON file changes.
+    """
+    path = os.path.join(os.path.dirname(__file__), "voice_catalog.json")
+    try:
+        version = os.path.getmtime(path)
+    except Exception:
+        version = 0.0
+    raw = _load_voice_catalog(version)
+    return [VoiceDescriptor(**item) for item in raw if isinstance(item, dict)]
+
+
+class SetVoiceRequest(BaseModel):
+    voice_id: str
+
+
+@app.patch("/session/{session_id}/voice")
+async def update_session_voice(session_id: str, request: SetVoiceRequest):
+    """Update the session's selected voice. Validates against the catalog."""
+    session = _get_session(session_id)
+    voice_id = (request.voice_id or "").strip()
+    if not voice_id:
+        raise HTTPException(status_code=400, detail="voice_id is required")
+
+    # Validate against current catalog; invalidate cache on file changes
+    _catalog_path = os.path.join(os.path.dirname(__file__), "voice_catalog.json")
+    try:
+        _version = os.path.getmtime(_catalog_path)
+    except Exception:
+        _version = 0.0
+    catalog_ids = {item.get("id") for item in _load_voice_catalog(_version) if isinstance(item, dict)}
+    if catalog_ids and voice_id not in catalog_ids:
+        raise HTTPException(status_code=400, detail="Unknown voice_id")
+
+    settings = session.get("voice_settings") or {}
+    settings["voice_id"] = voice_id
+    session["voice_settings"] = settings
+    _persist_session_state(session_id, session)
+
+    return {"ok": True, "voice_id": voice_id}
+
+
+def _catalog_lookup() -> List[Dict[str, Any]]:
+    """Helper to return the current voice catalog with cache invalidation."""
+    path = os.path.join(os.path.dirname(__file__), "voice_catalog.json")
+    try:
+        version = os.path.getmtime(path)
+    except Exception:
+        version = 0.0
+    return _load_voice_catalog(version)
+
+
+@app.get("/voices/preview/{voice_id}")
+async def voice_preview(voice_id: str):
+    """Return an MP3 preview for the given voice.
+
+    Strategy:
+    - If a pre-generated preview file exists under app/static/voices, serve it.
+    - Else, synthesize a short sample via OpenAI TTS and cache it to disk.
+    """
+    voice_id = (voice_id or "").strip().lower()
+    if not voice_id:
+        raise HTTPException(status_code=400, detail="voice_id is required")
+
+    # Validate voice against catalog ids if available
+    catalog = _catalog_lookup()
+    valid_ids = {v.get("id") for v in catalog if isinstance(v, dict)}
+    if valid_ids and voice_id not in valid_ids:
+        raise HTTPException(status_code=404, detail="Unknown voice")
+
+    # Serve cached/static file if present
+    static_dir = os.path.join("app", "static", "voices")
+    os.makedirs(static_dir, exist_ok=True)
+    filename = f"{voice_id}-preview.mp3"
+    file_path = os.path.join(static_dir, filename)
+    if os.path.exists(file_path):
+        return FileResponse(file_path, media_type="audio/mpeg")
+
+    # If no API key, we can't synthesize a preview
+    if not OPENAI_API_KEY:
+        raise HTTPException(status_code=503, detail="Preview unavailable")
+
+    # Build a short sample utterance
+    label = None
+    for item in catalog:
+        try:
+            if item.get("id") == voice_id:
+                label = item.get("label") or voice_id
+                break
+        except Exception:
+            continue
+    label = label or voice_id
+    sample_text = f"Hello! This is the {label} voice sample for your interview practice."
+
+    # Synthesize via OpenAI TTS HTTP API to avoid adding SDK complexity here
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            tts_resp = await client.post(
+                "https://api.openai.com/v1/audio/speech",
+                headers={
+                    "Authorization": f"Bearer {OPENAI_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": "gpt-4o-mini-tts",
+                    "voice": voice_id,
+                    "input": sample_text,
+                    "format": "mp3",
+                },
+            )
+            tts_resp.raise_for_status()
+            audio_bytes = tts_resp.content
+    except httpx.HTTPStatusError as exc:
+        logger.exception("Voice preview synthesis failed: %s %s", exc.response.status_code, exc.response.text)
+        raise HTTPException(status_code=exc.response.status_code, detail="Unable to synthesize preview")
+    except Exception:
+        logger.exception("Error generating voice preview")
+        raise HTTPException(status_code=502, detail="Preview service error")
+
+    # Cache to disk for subsequent requests
+    try:
+        with open(file_path, "wb") as f:
+            f.write(audio_bytes)
+    except Exception:
+        logger.exception("Failed to cache synthesized preview for %s", voice_id)
+
+    return Response(content=audio_bytes, media_type="audio/mpeg")
 
 
 # Helper functions

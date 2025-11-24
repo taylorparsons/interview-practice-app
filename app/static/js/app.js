@@ -9,29 +9,55 @@ function createInitialVoiceState() {
         remoteStream: null,
         transcriptBuffer: '',
         transcriptsByIndex: {},
-        persistedByIndex: {},
-        coachTextByIndex: {},
         messages: [],
-        streamingMessage: null,
-        userTranscriptBuffer: '',
-        userStreamingMessage: null,
-        lastUserTranscriptSource: null,
-        lastUserTranscriptAt: 0,
-        lastRealtimeUserTranscriptAt: 0,
-        lastBrowserUserTranscriptAt: 0,
+        agentStream: null,
+        userStream: null,
+        activityMonitor: null,
+        browserAsrActive: false,
+        // True while the agent is speaking; used to suppress browser ASR echo
+        agentSpeaking: false,
+        // When true, browser ASR results are ignored (set during agent audio)
+        suppressBrowserAsr: false,
+        // Normalized text of the most recent finalized user message to avoid dupes
+        lastUserFinalNormalized: '',
+        // Remember who last completed a turn so we can choose whether to
+        // start a new bubble or continue the previous one.
+        lastFinalSpeaker: '',
+        config: {
+            // Default OFF: rely on server-side transcription unless explicitly enabled
+            useBrowserAsr: false,
+            showMetadata: false,
+        },
     };
 }
+
+function loadStoredValue(key, fallback) {
+    try {
+        if (typeof localStorage === 'undefined') return fallback;
+        const raw = localStorage.getItem(key);
+        return raw ? raw : fallback;
+    } catch (e) {
+        return fallback;
+    }
+}
+
+const defaultCoachPersona = loadStoredValue('coachPersona', 'discovery');
+const defaultAgentName = loadStoredValue('agentName', 'Coach');
 
 function createInitialState() {
     return {
         sessionId: null,
         sessionName: null,
-        agentName: (typeof localStorage !== 'undefined' && localStorage.getItem('agentName')) || 'Coach',
-        coachPersona: (typeof localStorage !== 'undefined' && localStorage.getItem('coachPersona')) || 'discovery',
         questions: [],
         currentQuestionIndex: 0,
         answers: [],
         evaluations: [],
+        reviewFlags: {},
+        coachLevel: 'level_1',
+        coachPersona: defaultCoachPersona,
+        agentName: defaultAgentName,
+        resumeText: '',
+        jobDescText: '',
         room: null,
         participant: null,
         isRecording: false,
@@ -57,6 +83,12 @@ const viewDocsBtn = document.getElementById('view-docs');
 const resumeDocEl = document.getElementById('resume-doc');
 const jobDocEl = document.getElementById('jobdoc-doc');
 const resumeActions = document.getElementById('resume-actions');
+// App bar controls
+const newInterviewBtn = document.getElementById('global-new-interview');
+const openSessionsBtn = document.getElementById('global-sessions');
+const openSettingsBtn = document.getElementById('global-settings');
+// Manual answer UI controls (hidden during live voice)
+const answerLabel = document.querySelector('label[for="answer"]');
 const resumeSessionBtn = document.getElementById('resume-session');
 const clearSessionBtn = document.getElementById('clear-session');
 const sessionsSelect = document.getElementById('saved-sessions');
@@ -103,6 +135,67 @@ const voiceAudio = document.getElementById('voice-audio');
 const rememberBtn = document.getElementById('remember-snippet');
 const agentNameInput = document.getElementById('agent-name');
 const coachPersonaSelect = document.getElementById('coach-persona');
+if (coachPersonaSelect) {
+    coachPersonaSelect.value = state.coachPersona || 'discovery';
+}
+if (agentNameInput) {
+    agentNameInput.value = state.agentName || 'Coach';
+}
+updateRememberAvailability();
+const voiceActivityIndicator = document.getElementById('voice-activity-indicator');
+const voiceActivityDot = voiceActivityIndicator
+    ? voiceActivityIndicator.querySelector('[data-indicator-dot]')
+    : null;
+const voiceActivityLabel = voiceActivityIndicator
+    ? voiceActivityIndicator.querySelector('[data-indicator-label]')
+    : null;
+const toggleBrowserAsr = document.getElementById('toggle-browser-asr');
+const toggleShowMetadata = document.getElementById('toggle-show-metadata');
+const exportTranscriptBtn = document.getElementById('export-transcript');
+const voiceSelect = document.getElementById('voice-select');
+const voicePreviewBtn = document.getElementById('voice-preview');
+const voiceSaveBtn = document.getElementById('voice-save');
+const voicePreviewAudio = document.getElementById('voice-preview-audio');
+// Coaching level controls
+const coachLevelSelect = document.getElementById('coach-level-select');
+const coachLevelSaveBtn = document.getElementById('coach-level-save');
+// Voice submission button (parity with typed Submit)
+const submitVoiceBtn = document.getElementById('submit-voice-answer');
+const muteVoiceBtn = document.getElementById('mute-voice');
+// Question rail & drawer
+const questionRailList = document.getElementById('question-rail-list');
+const questionDrawer = document.getElementById('question-drawer');
+const questionDrawerList = document.getElementById('question-drawer-list');
+const openQuestionDrawerBtn = document.getElementById('open-question-drawer');
+const closeQuestionDrawerBtn = document.getElementById('close-question-drawer');
+// Footer controls
+const prevQuestionBtn = document.getElementById('prev-question');
+const markReviewBtn = document.getElementById('mark-review');
+const nextQuestionFooterBtn = document.getElementById('next-question-footer');
+// Sessions modal
+const sessionsModal = document.getElementById('sessions-modal');
+const sessionsSearch = document.getElementById('sessions-search');
+const sessionsRefresh = document.getElementById('sessions-refresh');
+const sessionsModalSelect = document.getElementById('sessions-modal-select');
+const sessionsLoadBtn = document.getElementById('sessions-load');
+const sessionsRenameBtn = document.getElementById('sessions-rename');
+const sessionsDeleteBtn = document.getElementById('sessions-delete');
+const sessionsRenameInput = document.getElementById('sessions-rename-input');
+const sessionsCloseBtn = document.getElementById('close-sessions');
+// Voice settings drawer
+const openVoiceSettingsBtn = document.getElementById('open-voice-settings');
+const voiceSettingsDrawer = document.getElementById('voice-settings-drawer');
+const closeVoiceSettingsBtn = document.getElementById('close-voice-settings');
+const toggleBrowserAsr2 = document.getElementById('toggle-browser-asr-2');
+const toggleShowMetadata2 = document.getElementById('toggle-show-metadata-2');
+const coachLevelSelect2 = document.getElementById('coach-level-select-2');
+const coachLevelSaveBtn2 = document.getElementById('coach-level-save-2');
+const voiceSelect2 = document.getElementById('voice-select-2');
+const voicePreviewBtn2 = document.getElementById('voice-preview-2');
+const voiceSaveBtn2 = document.getElementById('voice-save-2');
+const voicePreviewAudio2 = document.getElementById('voice-preview-audio-2');
+const voiceSelect2Status = document.getElementById('voice-select-2-status');
+const voiceSelect2Retry = document.getElementById('voice-select-2-retry');
 
 const voiceStatusClasses = {
     idle: 'text-gray-500',
@@ -111,166 +204,15 @@ const voiceStatusClasses = {
     error: 'text-red-600'
 };
 
-const SAVED_SESSIONS_KEY = 'interviewSavedSessions';
-const SESSION_SYNC_TTL_MS = 30_000;
-let remoteSessionsCache = [];
-let remoteSessionsFetchedAt = 0;
-let remoteSessionsPromise = null;
-let voiceTimelineViewed = false;
-
-function logUiEvent(eventSlug, details = {}) {
-    if (typeof console === 'undefined' || typeof console.debug !== 'function') {
-        return;
-    }
-    const base = {
-        event: `ui.${eventSlug}`,
-        sessionId: state.sessionId || null,
-    };
-    if (Number.isInteger(state.currentQuestionIndex)) {
-        base.questionIndex = state.currentQuestionIndex;
-    }
-    console.debug(`[ui] ${eventSlug}`, { ...base, ...details });
-}
-
-if (voiceTranscript) {
-    voiceTranscript.addEventListener('scroll', () => {
-        if (voiceTimelineViewed) {
-            return;
-        }
-        const threshold = Math.max(40, voiceTranscript.scrollHeight * 0.5);
-        const current = voiceTranscript.scrollTop + voiceTranscript.clientHeight;
-        if (current >= threshold) {
-            voiceTimelineViewed = true;
-            logUiEvent('voice.timeline.user.view', {});
-        }
-    });
-}
-
-function invalidateRemoteSessionsCache() {
-    remoteSessionsCache = [];
-    remoteSessionsFetchedAt = 0;
-}
-
-async function fetchRemoteSessions(force = false) {
-    const now = Date.now();
-    if (!force && remoteSessionsCache.length && (now - remoteSessionsFetchedAt) < SESSION_SYNC_TTL_MS) {
-        return remoteSessionsCache;
-    }
-    if (remoteSessionsPromise) {
-        return remoteSessionsPromise;
-    }
-    remoteSessionsPromise = (async () => {
-        try {
-            const res = await fetch('/sessions');
-            if (!res.ok) {
-                throw new Error(`Failed to fetch sessions (${res.status})`);
-            }
-            const payload = await res.json();
-            const rows = Array.isArray(payload) ? payload : [];
-            remoteSessionsCache = rows.map((row) => ({
-                id: row.id,
-                name: row.name || `Session ${String(row.id).slice(0, 8)}`,
-                updated_at: row.updated_at || row.created_at || new Date().toISOString(),
-            }));
-            remoteSessionsFetchedAt = Date.now();
-            logUiEvent('session.list.sync', { count: remoteSessionsCache.length });
-            return remoteSessionsCache;
-        } catch (error) {
-            logUiEvent('session.list.sync_error', { message: error.message });
-            throw error;
-        } finally {
-            remoteSessionsPromise = null;
-        }
-    })();
-    return remoteSessionsPromise;
-}
-
-async function syncSavedSessions({ force = false } = {}) {
-    try {
-        const items = await fetchRemoteSessions(force);
-        if (Array.isArray(items) && items.length) {
-            items.forEach((item) => upsertSavedSession(item));
-        }
-        return items;
-    } catch (error) {
-        return [];
-    }
-}
-
-function loadSavedSessions() {
-    if (typeof localStorage === 'undefined') {
-        return [];
-    }
-    try {
-        const raw = localStorage.getItem(SAVED_SESSIONS_KEY);
-        if (!raw) return [];
-        const parsed = JSON.parse(raw);
-        return Array.isArray(parsed) ? parsed : [];
-    } catch (err) {
-        console.warn('Unable to parse saved sessions from storage', err);
-        return [];
-    }
-}
-
-function fallbackSavedSessionFromLocalId() {
-    if (typeof localStorage === 'undefined') {
-        return null;
-    }
-    try {
-        const last = localStorage.getItem('interviewSessionId');
-        if (!last) {
-            return null;
-        }
-        const name = localStorage.getItem('interviewSessionName');
-        return {
-            id: last,
-            name: (name && name.trim()) || `Session ${String(last).slice(0, 8)}`,
-            updated_at: new Date().toISOString(),
-        };
-    } catch (err) {
-        return null;
-    }
-}
-
-function saveSavedSessions(items) {
-    if (typeof localStorage === 'undefined') {
-        return;
-    }
-    localStorage.setItem(SAVED_SESSIONS_KEY, JSON.stringify(items || []));
-}
-
-function upsertSavedSession(meta = {}) {
-    if (!meta || !meta.id) {
-        return;
-    }
-    const sessions = loadSavedSessions();
-    const idx = sessions.findIndex((s) => s.id === meta.id);
-    const entry = {
-        id: meta.id,
-        name: meta.name || `Session ${String(meta.id).slice(0, 8)}`,
-        updated_at: meta.updated_at || new Date().toISOString(),
-    };
-    if (idx >= 0) {
-        sessions[idx] = { ...sessions[idx], ...entry };
-    } else {
-        sessions.push(entry);
-    }
-    saveSavedSessions(sessions);
-}
-
-function removeSavedSession(id) {
-    if (!id) {
-        return;
-    }
-    const sessions = loadSavedSessions();
-    const next = sessions.filter((s) => s.id !== id);
-    saveSavedSessions(next);
-}
-
-function getSavedSession(id) {
-    if (!id) return null;
-    return loadSavedSessions().find((s) => s.id === id) || null;
-}
+const baseVoiceActivityDotClass = 'inline-flex h-2.5 w-2.5 rounded-full transition';
+const voiceActivityModes = {
+    idle: { dot: 'bg-gray-300', label: 'Mic idle' },
+    listening: { dot: 'bg-amber-400', label: 'Listening…' },
+    speaking: { dot: 'bg-green-500 animate-pulse', label: 'Hearing you…' },
+    muted: { dot: 'bg-red-500', label: 'Mic blocked' },
+    unsupported: { dot: 'bg-gray-400', label: 'Mic level unavailable' },
+};
+let voiceActivityState = 'idle';
 
 function setVoiceControls(active) {
     if (startVoiceBtn) {
@@ -279,11 +221,39 @@ function setVoiceControls(active) {
     if (stopVoiceBtn) {
         stopVoiceBtn.classList.toggle('hidden', !active);
     }
-    if (rememberBtn) {
-        rememberBtn.disabled = !state.sessionId;
-        rememberBtn.classList.toggle('opacity-50', !state.sessionId);
-        rememberBtn.classList.toggle('cursor-not-allowed', !state.sessionId);
+}
+
+function updateRememberAvailability() {
+    if (!rememberBtn) return;
+    const enabled = !!state.sessionId;
+    rememberBtn.disabled = !enabled;
+    rememberBtn.classList.toggle('opacity-50', !enabled);
+    rememberBtn.classList.toggle('cursor-not-allowed', !enabled);
+}
+
+// Toggle layout between typed/manual vs. live voice
+function setVoiceLayout(isLive) {
+    // Hide manual input controls while voice is live
+    if (answerLabel) answerLabel.classList.toggle('hidden', isLive);
+    if (answerInput) answerInput.classList.toggle('hidden', isLive);
+    if (answerBtn) answerBtn.classList.toggle('hidden', isLive);
+    if (getExampleBtn) getExampleBtn.classList.toggle('hidden', isLive);
+    const micButtonEl = document.getElementById('mic-button');
+    if (micButtonEl) {
+        const container = micButtonEl.parentElement || micButtonEl;
+        container.classList.toggle('hidden', isLive);
     }
+    // Expand transcript viewport while live for better readability
+    if (voiceTranscript) {
+        voiceTranscript.classList.toggle('max-h-64', !isLive);
+        voiceTranscript.classList.toggle('max-h-96', isLive);
+    }
+    // Toggle visibility of pre-call settings and inline mute
+    const voicePre = document.getElementById('voice-settings-pre');
+    if (voicePre) voicePre.classList.toggle('hidden', isLive);
+    if (muteVoiceBtn) muteVoiceBtn.classList.toggle('hidden', !isLive);
+    // Re-evaluate whether the voice transcript is ready to submit
+    try { updateVoiceSubmitAvailability(); } catch (_) {}
 }
 
 function setVoiceEnabled(enabled) {
@@ -310,106 +280,387 @@ function clearVoiceTranscript() {
     }
     if (state && state.voice) {
         state.voice.transcriptBuffer = '';
-        state.voice.streamingMessage = null;
+        state.voice.agentStream = null;
+        state.voice.userStream = null;
         state.voice.transcriptsByIndex = {};
-        state.voice.persistedByIndex = {};
-        state.voice.coachTextByIndex = {};
         state.voice.messages = [];
-        state.voice.userTranscriptBuffer = '';
-        state.voice.userStreamingMessage = null;
-        state.voice.lastUserTranscriptSource = null;
-        state.voice.lastUserTranscriptAt = 0;
-        state.voice.lastRealtimeUserTranscriptAt = 0;
-        state.voice.lastBrowserUserTranscriptAt = 0;
     }
-    voiceTimelineViewed = false;
     voiceTranscript.dataset.empty = 'true';
     voiceTranscript.innerHTML = '<p class="text-xs text-gray-500">Voice transcripts will appear here once the realtime session begins.</p>';
+    setVoiceActivityIndicator('idle');
+    try { updateVoiceSubmitAvailability(); } catch (_) {}
 }
 
-function readTranscriptValue(map, index) {
-    if (!map) return '';
-    const strKey = String(index);
-    return (map[strKey] || map[index] || '').trim();
+const voiceRoleToBackend = {
+    agent: 'coach',
+    coach: 'coach',
+    user: 'candidate',
+    candidate: 'candidate',
+    system: 'system',
+};
+
+const voiceRoleToDisplay = {
+    coach: 'agent',
+    candidate: 'user',
+};
+
+function findTextCandidate(input, depth = 0, seen = new Set()) {
+    if (!input || depth > 4) {
+        return '';
+    }
+    if (typeof input === 'string') {
+        const trimmed = input.trim();
+        if (trimmed && trimmed.length <= 4000) {
+            return trimmed;
+        }
+        return '';
+    }
+    if (typeof input !== 'object') {
+        return '';
+    }
+    if (seen.has(input)) {
+        return '';
+    }
+    seen.add(input);
+
+    const prioritizedKeys = ['transcript', 'text', 'value', 'caption', 'utterance'];
+    for (const key of prioritizedKeys) {
+        if (typeof input[key] === 'string') {
+            const candidate = input[key].trim();
+            if (candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    const collections = Array.isArray(input) ? input : Object.values(input);
+    for (const entry of collections) {
+        const found = findTextCandidate(entry, depth + 1, seen);
+        if (found) {
+            return found;
+        }
+    }
+
+    return '';
 }
 
-function persistUserTranscript(questionIndex, text, options = {}) {
-    const { source } = options;
-    if (!state.sessionId || !Number.isInteger(questionIndex)) {
-        return Promise.resolve();
+function extractTranscriptFromRealtimeItem(item) {
+    if (!item || typeof item !== 'object') {
+        return '';
     }
-    const clean = (text || '').trim();
-    if (!clean) {
-        return Promise.resolve();
+
+    if (typeof item.formatted === 'string') {
+        const formattedPlain = item.formatted.trim();
+        if (formattedPlain) {
+            return formattedPlain;
+        }
     }
-    const payload = {
-        question_index: questionIndex,
-        text: clean,
+    if (item.formatted && typeof item.formatted === 'object') {
+        const formattedTranscript =
+            item.formatted.transcript || item.formatted.text || item.formatted.value || '';
+        if (typeof formattedTranscript === 'string' && formattedTranscript.trim()) {
+            return formattedTranscript.trim();
+        }
+        if (Array.isArray(item.formatted.messages)) {
+            for (const message of item.formatted.messages) {
+                const candidate = extractTranscriptFromRealtimeItem(message);
+                if (candidate) {
+                    return candidate;
+                }
+            }
+        }
+    }
+
+    if (Array.isArray(item.content)) {
+        for (const element of item.content) {
+            const candidate = extractTranscriptFromRealtimeItem(element);
+            if (candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    const direct = findTextCandidate(item);
+    return direct;
+}
+
+function setVoiceActivityIndicator(mode) {
+    if (!voiceActivityIndicator) {
+        return;
+    }
+    const config = voiceActivityModes[mode] || voiceActivityModes.idle;
+    voiceActivityState = mode;
+    if (voiceActivityDot) {
+        voiceActivityDot.className = `${baseVoiceActivityDotClass} ${config.dot}`;
+    }
+    if (voiceActivityLabel) {
+        voiceActivityLabel.textContent = config.label;
+    }
+}
+
+function stopVoiceActivityMonitor() {
+    if (!state || !state.voice || !state.voice.activityMonitor) {
+        setVoiceActivityIndicator('idle');
+        return;
+    }
+    const monitor = state.voice.activityMonitor;
+    if (monitor.rafId) {
+        cancelAnimationFrame(monitor.rafId);
+    }
+    if (monitor.source) {
+        try {
+            monitor.source.disconnect();
+        } catch (_) {}
+    }
+    if (monitor.context && typeof monitor.context.close === 'function') {
+        monitor.context.close().catch(() => {});
+    }
+    state.voice.activityMonitor = null;
+    setVoiceActivityIndicator('idle');
+}
+
+function startVoiceActivityMonitor(stream) {
+    if (!stream) {
+        return;
+    }
+    const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContextCtor) {
+        setVoiceActivityIndicator('unsupported');
+        return;
+    }
+    stopVoiceActivityMonitor();
+
+    const context = new AudioContextCtor();
+    const source = context.createMediaStreamSource(stream);
+    const analyser = context.createAnalyser();
+    analyser.fftSize = 512;
+    source.connect(analyser);
+
+    const dataArray = new Uint8Array(analyser.fftSize);
+    const monitor = {
+        context,
+        analyser,
+        source,
+        dataArray,
+        rafId: null,
+        lastSpeechAt: performance.now(),
     };
-    if (source && typeof source === 'string' && source.trim()) {
-        payload.source = source.trim();
+
+    const threshold = 0.045;
+    const silenceWindowMs = 600;
+
+    const tick = () => {
+        analyser.getByteTimeDomainData(dataArray);
+        let sumSquares = 0;
+        for (let i = 0; i < dataArray.length; i += 1) {
+            const centered = (dataArray[i] - 128) / 128;
+            sumSquares += centered * centered;
+        }
+        const rms = Math.sqrt(sumSquares / dataArray.length);
+        const speaking = rms > threshold;
+        if (speaking) {
+            monitor.lastSpeechAt = performance.now();
+            if (voiceActivityState !== 'speaking') {
+                setVoiceActivityIndicator('speaking');
+            }
+        } else if (performance.now() - monitor.lastSpeechAt > silenceWindowMs) {
+            if (voiceActivityState !== 'listening') {
+                setVoiceActivityIndicator('listening');
+            }
+        }
+        monitor.rafId = requestAnimationFrame(tick);
+    };
+
+    if (context.state === 'suspended' && typeof context.resume === 'function') {
+        context.resume().catch(() => {});
     }
-    return fetch(`/session/${state.sessionId}/voice-transcript`, {
+
+    state.voice.activityMonitor = monitor;
+    setVoiceActivityIndicator('listening');
+    tick();
+}
+
+function handleUserTranscriptChunk(transcript, options = {}) {
+    if (!state || !state.voice) {
+        return;
+    }
+
+    const finalize = !!options.finalize;
+    const rawText = typeof transcript === 'string' ? transcript : '';
+    const text = rawText.trim();
+    const hasContent = text.length > 0;
+    const questionIndex = state.currentQuestionIndex;
+
+    if (!state.voice.userStream && !hasContent) {
+        return;
+    }
+
+    if (!state.voice.userStream) {
+        const meta = {
+            ts: Date.now(),
+            confidence: typeof options.confidence === 'number' ? options.confidence : undefined,
+            source: options.source || undefined,
+        };
+        // If the previous finalized speaker was the user, continue appending to the
+        // last 'You' bubble even for interim chunks to avoid creating a new bubble.
+        const lastEntry = state.voice.messages && state.voice.messages[state.voice.messages.length - 1];
+        // Prefer a purely structural check: if the last rendered entry is an existing
+        // finalized 'You' bubble, continue appending text into it. This is resilient
+        // to event ordering differences across browsers and realtime transports.
+        // Structural coalescing: if the last rendered entry is a finalized
+        // 'You' bubble, append text into it (covers both interim and final
+        // chunks), until the Coach speaks.
+        const mayContinueUserBubble = !!(lastEntry && lastEntry.role === 'user' && !lastEntry.stream && voiceTranscript && voiceTranscript.lastElementChild);
+        if (mayContinueUserBubble) {
+            const p = voiceTranscript.lastElementChild.querySelector('p');
+            if (p) {
+                const base = lastEntry.text || '';
+                const joined = hasContent ? (base ? (base + ' ' + text) : text) : base;
+                // Create a synthetic stream against the last entry
+                state.voice.userStream = {
+                    element: p,
+                    entryIndex: state.voice.messages.length - 1,
+                    text: joined,
+                };
+                p.textContent = joined;
+                lastEntry.text = joined;
+                lastEntry.stream = !finalize;
+                if (Number.isInteger(questionIndex)) {
+                    state.voice.transcriptsByIndex[questionIndex] = joined;
+                }
+                if (finalize && hasContent) {
+                    const persistIdx = Number.isInteger(questionIndex) ? questionIndex : null;
+                    persistVoiceMessage('user', text, { questionIndex: persistIdx });
+                    state.voice.userStream = null;
+                    state.voice.lastFinalSpeaker = 'user';
+                }
+                return;
+            }
+        }
+        const result = appendVoiceMessage('user', text, { stream: !finalize, meta });
+        if (!result) {
+            return;
+        }
+        state.voice.userStream = {
+            element: result.wrapper.querySelector('p'),
+            entryIndex: result.entryIndex,
+            text,
+        };
+    } else {
+        const stream = state.voice.userStream;
+        const updatedText = hasContent ? text : stream.text || '';
+        stream.text = updatedText;
+        if (stream.element) {
+            stream.element.textContent = updatedText;
+        }
+        if (
+            Number.isInteger(stream.entryIndex) &&
+            state.voice.messages &&
+            state.voice.messages[stream.entryIndex]
+        ) {
+            state.voice.messages[stream.entryIndex].text = updatedText;
+            state.voice.messages[stream.entryIndex].stream = !finalize;
+        }
+    }
+
+    const active = state.voice.userStream;
+
+    if (!finalize && active && active.text) {
+        if (Number.isInteger(questionIndex)) {
+            state.voice.transcriptsByIndex[questionIndex] = active.text;
+        }
+        try { updateVoiceSubmitAvailability(); } catch (_) {}
+        return;
+    }
+
+    if (finalize && active) {
+        const finalText = (text || active.text || '').trim();
+        if (!finalText) {
+            state.voice.userStream = null;
+            return;
+        }
+
+        // Deduplicate against the most recent finalized 'You' message (ignore case/punctuation)
+        const normalize = (s) => String(s).toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+        const currentNorm = normalize(finalText);
+        try {
+            for (let i = state.voice.messages.length - 1; i >= 0; i -= 1) {
+                const m = state.voice.messages[i];
+                if (m && m.role === 'user' && !m.stream && typeof m.text === 'string' && m.text.trim()) {
+                    const lastNorm = normalize(m.text);
+                    if (lastNorm === currentNorm) {
+                        // Update index snapshot but skip duplicate append/persist
+                        const qi = state.currentQuestionIndex;
+                        if (Number.isInteger(qi)) {
+                            state.voice.transcriptsByIndex[qi] = finalText;
+                        }
+                        state.voice.userStream = null;
+                        return;
+                    }
+                    break;
+                }
+            }
+        } catch (_) {}
+
+        if (active.element) {
+            active.element.textContent = finalText;
+        }
+        if (
+            Number.isInteger(active.entryIndex) &&
+            state.voice.messages &&
+            state.voice.messages[active.entryIndex]
+        ) {
+            state.voice.messages[active.entryIndex].text = finalText;
+            state.voice.messages[active.entryIndex].stream = false;
+        }
+
+        if (Number.isInteger(questionIndex)) {
+            state.voice.transcriptsByIndex[questionIndex] = finalText;
+        }
+
+        if (answerInput) {
+            const existingValue = answerInput.value || '';
+            if (!existingValue.trim()) {
+                answerInput.value = finalText;
+            }
+        }
+
+        const persistIdx = Number.isInteger(questionIndex) ? questionIndex : null;
+        persistVoiceMessage('user', finalText, { questionIndex: persistIdx });
+
+        state.voice.userStream = null;
+        state.voice.lastUserFinalNormalized = currentNorm;
+        state.voice.lastFinalSpeaker = 'user';
+        if (/(^|\b)(please\s+)?remember\s+(that|this|it|the\s+last\s+part)(\b|\s|[.!?,])/i.test(finalText)) {
+            triggerMemorize({ keyword: true });
+        }
+        try { updateVoiceSubmitAvailability(); } catch (_) {}
+    }
+}
+
+function persistVoiceMessage(role, message, options = {}) {
+    if (!state.sessionId || !message) {
+        return;
+    }
+    const trimmed = String(message).trim();
+    if (!trimmed) {
+        return;
+    }
+    const backendRole = voiceRoleToBackend[role] || role || 'system';
+    const payload = {
+        role: backendRole,
+        text: trimmed,
+        timestamp: options.timestamp || new Date().toISOString(),
+        stream: !!options.stream,
+    };
+    if (Number.isInteger(options.questionIndex)) {
+        payload.question_index = options.questionIndex;
+    }
+    fetch(`/session/${state.sessionId}/voice-messages`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
-    });
-}
-
-function hydrateVoiceTranscriptFromSession(sessionData) {
-    if (!voiceTranscript || !sessionData) {
-        return;
-    }
-
-    const userMap = sessionData.voice_user_text || sessionData.voice_transcripts || {};
-    const coachMap = sessionData.voice_agent_text || {};
-    const questions = sessionData.questions || state.questions || [];
-
-    const indices = new Set();
-    Object.keys(userMap || {}).forEach((key) => {
-        const parsed = Number.parseInt(key, 10);
-        if (!Number.isNaN(parsed)) indices.add(parsed);
-    });
-    Object.keys(coachMap || {}).forEach((key) => {
-        const parsed = Number.parseInt(key, 10);
-        if (!Number.isNaN(parsed)) indices.add(parsed);
-    });
-    for (let i = 0; i < questions.length; i += 1) {
-        indices.add(i);
-    }
-
-    const sorted = Array.from(indices).sort((a, b) => a - b);
-    if (!sorted.length) {
-        return;
-    }
-
-    if (voiceTranscript.dataset.empty === 'true') {
-        voiceTranscript.innerHTML = '';
-        delete voiceTranscript.dataset.empty;
-    }
-
-    sorted.forEach((idx) => {
-        const candidateText = readTranscriptValue(userMap, idx) || readTranscriptValue(sessionData.voice_transcripts || {}, idx);
-        const coachText = readTranscriptValue(coachMap, idx);
-        const question = questions[idx] || null;
-
-        if (candidateText) {
-            const result = appendVoiceMessage('user', candidateText);
-            if (result && state.voice) {
-                state.voice.transcriptsByIndex[idx] = candidateText;
-                state.voice.persistedByIndex[idx] = candidateText;
-                state.voice.messages[result.entryIndex].question = question;
-            }
-        }
-
-        if (coachText) {
-            const result = appendVoiceMessage('agent', coachText);
-            if (result && state.voice) {
-                state.voice.coachTextByIndex[idx] = coachText;
-                state.voice.messages[result.entryIndex].question = question;
-            }
-        }
-    });
+    }).catch(() => {});
 }
 
 function appendVoiceMessage(role, message, options = {}) {
@@ -422,6 +673,15 @@ function appendVoiceMessage(role, message, options = {}) {
         return null;
     }
 
+    const displayRole = voiceRoleToDisplay[role] || role;
+
+    if (state && state.voice && Array.isArray(state.voice.messages) && !options.stream) {
+        const existing = state.voice.messages[state.voice.messages.length - 1];
+        if (existing && existing.role === displayRole && existing.text === text) {
+            return null;
+        }
+    }
+
     if (voiceTranscript.dataset.empty === 'true') {
         voiceTranscript.innerHTML = '';
         delete voiceTranscript.dataset.empty;
@@ -429,33 +689,61 @@ function appendVoiceMessage(role, message, options = {}) {
 
     const wrapper = document.createElement('div');
 
-    if (role === 'agent') {
+    if (displayRole === 'agent') {
         wrapper.className = 'bg-indigo-50 border border-indigo-100 text-indigo-800 text-sm rounded-lg p-3';
-    } else if (role === 'user') {
+    } else if (displayRole === 'user') {
         wrapper.className = 'bg-white border border-gray-200 text-gray-800 text-sm rounded-lg p-3';
     } else {
         wrapper.className = 'text-xs text-gray-500';
     }
 
-    if (role === 'agent' || role === 'user') {
+    if (displayRole === 'agent' || displayRole === 'user') {
         const label = document.createElement('div');
         label.className = 'text-xs uppercase tracking-wide font-semibold mb-1';
-        label.textContent = role === 'agent' ? (state.agentName || 'Coach') : 'You';
+        label.textContent = displayRole === 'agent' ? (state.agentName || 'Coach') : 'You';
         wrapper.appendChild(label);
 
         const content = document.createElement('p');
         content.textContent = text;
         wrapper.appendChild(content);
+        if (state.voice && state.voice.config && state.voice.config.showMetadata && options.meta) {
+            const meta = options.meta || {};
+            const parts = [];
+            if (meta.ts) {
+                try {
+                    const dt = new Date(meta.ts);
+                    const hh = String(dt.getHours()).padStart(2, '0');
+                    const mm = String(dt.getMinutes()).padStart(2, '0');
+                    const ss = String(dt.getSeconds()).padStart(2, '0');
+                    parts.push(`${hh}:${mm}:${ss}`);
+                } catch (_) {}
+            }
+            if (typeof meta.confidence === 'number') {
+                parts.push(`conf ${meta.confidence.toFixed(2)}`);
+            }
+            if (meta.source) {
+                parts.push(String(meta.source));
+            }
+            if (parts.length) {
+                const metaLine = document.createElement('div');
+                metaLine.className = 'mt-1 text-[10px] text-gray-500';
+                metaLine.textContent = parts.join(' • ');
+                wrapper.appendChild(metaLine);
+            }
+        }
     } else {
         wrapper.textContent = text;
     }
 
     const entry = {
-        role,
+        role: displayRole,
         text,
         timestamp: new Date().toISOString(),
         stream: !!options.stream,
     };
+    if (options.meta) {
+        entry.meta = options.meta;
+    }
     let entryIndex = null;
     if (state && state.voice && Array.isArray(state.voice.messages)) {
         state.voice.messages.push(entry);
@@ -478,11 +766,11 @@ function appendAgentDelta(text) {
         return;
     }
 
-    if (!state.voice.streamingMessage || state.voice.streamingMessage.role !== 'agent') {
+    if (!state.voice.agentStream || state.voice.agentStream.role !== 'agent') {
         const result = appendVoiceMessage('agent', cleanText, { stream: true });
         if (result) {
             const contentEl = result.wrapper.querySelector('p');
-            state.voice.streamingMessage = {
+            state.voice.agentStream = {
                 role: 'agent',
                 element: contentEl,
                 entryIndex: result.entryIndex,
@@ -490,13 +778,16 @@ function appendAgentDelta(text) {
             };
         }
     } else {
-        const stream = state.voice.streamingMessage;
+        const stream = state.voice.agentStream;
         stream.text += cleanText;
         const updated = stream.text;
         if (stream.element) {
             stream.element.textContent = updated;
         }
-        if (state.voice.messages[stream.entryIndex]) {
+        if (
+            Array.isArray(state.voice.messages) &&
+            state.voice.messages[stream.entryIndex]
+        ) {
             state.voice.messages[stream.entryIndex].text = updated;
         }
     }
@@ -504,265 +795,47 @@ function appendAgentDelta(text) {
 }
 
 function finalizeAgentMessage() {
-    const active = state.voice.streamingMessage;
+    const active = state.voice.agentStream;
     const finalText = (active && active.text ? active.text : state.voice.transcriptBuffer).trim();
 
     if (active && active.element) {
-        active.element.textContent = finalText;
+        // Format coach text (STAR + I) into readable lines within the bubble
+        const html = renderCoachTranscriptHtml(finalText);
+        if (html) {
+            active.element.innerHTML = html;
+        } else {
+            active.element.textContent = finalText;
+        }
     }
-    if (active && state.voice.messages[active.entryIndex]) {
+    if (
+        active &&
+        Array.isArray(state.voice.messages) &&
+        state.voice.messages[active.entryIndex]
+    ) {
         state.voice.messages[active.entryIndex].text = finalText;
         state.voice.messages[active.entryIndex].stream = false;
     }
     if (!active && finalText) {
         const result = appendVoiceMessage('agent', finalText);
-        if (result && state.voice.messages[result.entryIndex]) {
+        if (
+            result &&
+            Array.isArray(state.voice.messages) &&
+            state.voice.messages[result.entryIndex]
+        ) {
             state.voice.messages[result.entryIndex].stream = false;
         }
     }
 
     if (finalText) {
         const idx = state.currentQuestionIndex;
-        if (Number.isInteger(idx)) {
-            const coachMap = state.voice.coachTextByIndex || (state.voice.coachTextByIndex = {});
-            coachMap[idx] = finalText;
-            if (state.sessionId) {
-                fetch(`/session/${state.sessionId}/voice-agent-text`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ question_index: idx, text: finalText })
-                }).catch(() => {});
-            }
-        }
+        const persistIdx = Number.isInteger(idx) ? idx : null;
+        persistVoiceMessage('agent', finalText, { questionIndex: persistIdx });
     }
 
-    state.voice.streamingMessage = null;
+    state.voice.agentStream = null;
     state.voice.transcriptBuffer = '';
-}
-
-function normalizeTranscriptPayload(payload) {
-    if (!payload) {
-        return '';
-    }
-    if (typeof payload === 'string') {
-        return payload;
-    }
-    if (typeof payload.transcript === 'string') {
-        return payload.transcript;
-    }
-    if (typeof payload.text === 'string') {
-        return payload.text;
-    }
-    if (typeof payload.delta === 'string') {
-        return payload.delta;
-    }
-    if (payload.delta && typeof payload.delta.transcript === 'string') {
-        return payload.delta.transcript;
-    }
-    if (payload.delta && typeof payload.delta.text === 'string') {
-        return payload.delta.text;
-    }
-    if (Array.isArray(payload.results) && payload.results.length > 0) {
-        const primary = payload.results[0];
-        if (primary && typeof primary.transcript === 'string') {
-            return primary.transcript;
-        }
-        if (primary && Array.isArray(primary.alternatives) && primary.alternatives.length > 0) {
-            const alt = primary.alternatives[0];
-            if (alt && typeof alt.transcript === 'string') {
-                return alt.transcript;
-            }
-        }
-    }
-    const item = payload.item || payload;
-    if (item && item.input_audio && item.input_audio.transcription) {
-        const tx = item.input_audio.transcription;
-        if (typeof tx === 'string') {
-            return tx;
-        }
-        if (typeof tx.transcript === 'string') {
-            return tx.transcript;
-        }
-        if (typeof tx.text === 'string') {
-            return tx.text;
-        }
-    }
-    const content = item && Array.isArray(item.content) ? item.content : [];
-    for (const part of content) {
-        if (!part) continue;
-        if (typeof part.transcript === 'string' && part.transcript.trim()) {
-            return part.transcript;
-        }
-        if (typeof part.text === 'string' && part.text.trim()) {
-            return part.text;
-        }
-        if (part.input_audio && typeof part.input_audio.transcript === 'string') {
-            return part.input_audio.transcript;
-        }
-        if (part.input_audio && part.input_audio.transcription) {
-            const tx = part.input_audio.transcription;
-            if (typeof tx === 'string') {
-                return tx;
-            }
-            if (typeof tx.transcript === 'string') {
-                return tx.transcript;
-            }
-            if (typeof tx.text === 'string') {
-                return tx.text;
-            }
-        }
-    }
-    return '';
-}
-
-function appendUserTranscriptSegment(text, options = {}) {
-    const { done = false, source = 'realtime', confidence } = options;
-    const voiceState = state.voice;
-    if (!voiceState) {
-        return;
-    }
-
-    const rawText = typeof text === 'string' ? text : '';
-    const cleanText = rawText.trim();
-    const hasContent = cleanText.length > 0;
-
-    if (!voiceState.userStreamingMessage && !hasContent) {
-        return;
-    }
-
-    const now = Date.now();
-    voiceState.lastUserTranscriptSource = source;
-    voiceState.lastUserTranscriptAt = now;
-    if (source === 'realtime') {
-        voiceState.lastRealtimeUserTranscriptAt = now;
-    } else if (source === 'browser_asr') {
-        voiceState.lastBrowserUserTranscriptAt = now;
-    }
-
-    if (!voiceState.userStreamingMessage && hasContent) {
-        const lastIndex = Array.isArray(voiceState.messages) ? voiceState.messages.length - 1 : -1;
-        if (
-            lastIndex >= 0 &&
-            voiceState.messages[lastIndex] &&
-            voiceState.messages[lastIndex].role === 'user' &&
-            !voiceState.messages[lastIndex].stream &&
-            voiceTranscript &&
-            voiceTranscript.lastElementChild
-        ) {
-            const existingBubble = voiceTranscript.lastElementChild.querySelector('p');
-            if (existingBubble) {
-                voiceState.userStreamingMessage = {
-                    element: existingBubble,
-                    entryIndex: lastIndex,
-                    text: voiceState.messages[lastIndex].text || '',
-                    source: voiceState.messages[lastIndex].source || source,
-                };
-            }
-        }
-    }
-
-    if (!voiceState.userStreamingMessage && hasContent) {
-        const result = appendVoiceMessage('user', cleanText, { stream: !done });
-        if (result) {
-            const contentEl = result.wrapper.querySelector('p');
-            voiceState.userStreamingMessage = {
-                element: contentEl,
-                entryIndex: result.entryIndex,
-                text: cleanText,
-                source,
-            };
-            if (voiceState.messages[result.entryIndex]) {
-                voiceState.messages[result.entryIndex].source = source;
-                if (typeof confidence === 'number') {
-                    voiceState.messages[result.entryIndex].confidence = confidence;
-                }
-            }
-        }
-    }
-
-    const stream = voiceState.userStreamingMessage;
-    if (!stream) {
-        return;
-    }
-
-    let activeSource = typeof stream.source === 'string' ? stream.source : null;
-    if (!activeSource) {
-        stream.source = source;
-        activeSource = source;
-    }
-
-    if (activeSource === 'browser_asr' && source === 'realtime' && !done) {
-        return;
-    }
-
-    if (!stream.text) {
-        stream.text = cleanText;
-    } else if (source === 'browser_asr') {
-        stream.text = cleanText || stream.text;
-    } else if (done && cleanText) {
-        stream.text = cleanText;
-    } else if (!done && cleanText) {
-        stream.text = `${stream.text} ${cleanText}`.trim();
-    } else if (done && !cleanText && stream.text) {
-        stream.text = stream.text.trim();
-    }
-
-    stream.source = source;
-
-    if (stream.element) {
-        stream.element.textContent = stream.text;
-    }
-    if (voiceState.messages[stream.entryIndex]) {
-        voiceState.messages[stream.entryIndex].text = stream.text;
-        voiceState.messages[stream.entryIndex].stream = !done;
-        voiceState.messages[stream.entryIndex].source = stream.source || source;
-        if (typeof confidence === 'number') {
-            voiceState.messages[stream.entryIndex].confidence = confidence;
-        }
-    }
-
-    const idx = state.currentQuestionIndex;
-    if (Number.isInteger(idx)) {
-        const persistedByIndex = state.voice.persistedByIndex || (state.voice.persistedByIndex = {});
-        voiceState.userTranscriptBuffer = stream.text;
-        if (done) {
-            voiceState.transcriptsByIndex[idx] = stream.text;
-            const finalText = (stream.text || '').trim();
-            if (finalText && persistedByIndex[idx] !== finalText) {
-                persistUserTranscript(idx, finalText, { source: stream.source || source })
-                    .then((response) => {
-                        if (response && response.ok === false) {
-                            throw new Error(`HTTP ${response.status}`);
-                        }
-                        persistedByIndex[idx] = finalText;
-                        logUiEvent('voice.timeline.user.append', {
-                            questionIndex: idx,
-                            characters: finalText.length,
-                            source: stream.source || source || 'unknown',
-                        });
-                    })
-                    .catch((err) => {
-                        console.debug('Unable to persist realtime transcript:', err);
-                    });
-            }
-        }
-    }
-
-    if (done) {
-        voiceState.userStreamingMessage = null;
-        const buffer = stream.text;
-        if (buffer) {
-            try {
-                const lower = buffer.toLowerCase();
-                if (/(^|\b)(please\s+)?remember\s+(that|this|it|the\s+last\s+part)(\b|\s|[.!?,])/i.test(lower)) {
-                    triggerMemorize({ keyword: true });
-                }
-            } catch (_) {
-                // ignore keyword errors
-            }
-        }
-        voiceState.userTranscriptBuffer = '';
-    }
+    if (state.voice) { state.voice.lastFinalSpeaker = 'agent'; }
+    try { updateVoiceSubmitAvailability(); } catch (_) {}
 }
 
 function handleVoiceEvent(event) {
@@ -811,21 +884,34 @@ function handleVoiceEvent(event) {
             if (part.type === 'audio' && typeof part.transcript === 'string') {
                 appendAgentDelta(part.transcript);
                 finalizeAgentMessage();
+                // Agent finished a spoken segment; allow browser ASR again
+                if (state.voice) {
+                    state.voice.agentSpeaking = false;
+                    state.voice.suppressBrowserAsr = false;
+                }
             }
             break;
         }
         case 'output_audio_buffer.started': {
             state.voice.transcriptBuffer = '';
-            state.voice.streamingMessage = null;
+            state.voice.agentStream = null;
+            if (state.voice) {
+                state.voice.agentSpeaking = true;
+                state.voice.suppressBrowserAsr = true;
+            }
             break;
         }
         case 'response.output_text.done':
         case 'response.completed': {
             finalizeAgentMessage();
+            if (state.voice) {
+                state.voice.agentSpeaking = false;
+                state.voice.suppressBrowserAsr = false;
+            }
             break;
         }
         case 'response.created': {
-            if (!state.voice.streamingMessage) {
+            if (!state.voice.agentStream) {
                 appendAgentDelta('');
             }
             break;
@@ -837,72 +923,117 @@ function handleVoiceEvent(event) {
             state.voice.transcriptBuffer = '';
             break;
         }
-        case 'conversation.item.created': {
-            const role = event.item?.role || event.role;
-            if (role === 'user') {
-                const text = normalizeTranscriptPayload(event);
-                if (text) {
-                    console.debug('[voice] user item created', text);
-                    appendUserTranscriptSegment(text, { done: true, source: 'realtime' });
-                } else {
-                    console.debug('[voice] user item created without transcript', event);
-                }
-            }
-            break;
-        }
-        case 'conversation.item.completed': {
-            const role = event.item?.role || event.role;
-            if (role === 'user') {
-                const text = normalizeTranscriptPayload(event);
-                if (text) {
-                    console.debug('[voice] user item completed', text);
-                    appendUserTranscriptSegment(text, { done: true, source: 'realtime' });
-                } else {
-                    console.debug('[voice] user item completed missing transcript', event);
-                }
-            }
+        case 'conversation.item.input_audio_transcription.completed':
+        case 'response.input_audio_transcription.completed':
+        case 'input_audio_buffer.speech_transcribed': {
+            const transcriptText = event.transcript || event.text || '';
+            handleUserTranscriptChunk(transcriptText, { finalize: true });
             break;
         }
         case 'conversation.item.input_audio_transcription.delta':
-        case 'input_audio_buffer.transcription.delta': {
-            const text = normalizeTranscriptPayload(event);
-            if (text) {
-                console.debug('[voice] user transcript delta', { type: event.type, text });
-            } else {
-                console.debug('[voice] user transcript delta missing text', event);
-            }
-            appendUserTranscriptSegment(text, { done: false, source: 'realtime' });
+        case 'response.input_audio_transcription.delta':
+        case 'input_audio_buffer.transcript.delta': {
+            const deltaText =
+                event.delta?.transcript ||
+                event.transcript ||
+                (Array.isArray(event.deltas) ? event.deltas.map((d) => d.transcript).join(' ') : '');
+            handleUserTranscriptChunk(deltaText);
             break;
         }
-        case 'conversation.item.input_audio_transcription.completed':
-        case 'input_audio_buffer.speech_transcribed':
-        case 'input_audio_buffer.transcription.completed': {
-            const text = normalizeTranscriptPayload(event);
-            if (text) {
-                console.debug('[voice] user transcript completed', { type: event.type, text });
-            } else {
-                console.debug('[voice] user transcript completed missing text', event);
-            }
-            appendUserTranscriptSegment(text, { done: true, source: 'realtime' });
+        case 'input_audio_buffer.speech_started': {
+            setVoiceActivityIndicator('speaking');
             break;
         }
-        case 'response.input_text.delta': {
-            const text = normalizeTranscriptPayload(event);
-            if (text) {
-                console.debug('[voice] input text delta', text);
-            }
-            appendUserTranscriptSegment(text, { done: false, source: 'realtime' });
+        case 'input_audio_buffer.speech_stopped':
+        case 'input_audio_buffer.committed': {
+            setVoiceActivityIndicator('listening');
             break;
         }
-        case 'response.input_text.done': {
-            const text = normalizeTranscriptPayload(event);
-            if (text) {
-                console.debug('[voice] input text done', text);
+        case 'conversation.item.created':
+        case 'conversation.item.updated': {
+            const item = event.item || {};
+            const role = (item.role || '').toLowerCase();
+            let text = extractTranscriptFromRealtimeItem(item);
+            const isFinal = item.status === 'completed' || event.type === 'conversation.item.updated';
+            const contentParts = Array.isArray(item.content) ? item.content : [];
+            const hasAudioOnly =
+                contentParts.length > 0 &&
+                contentParts.every(
+                    (part) =>
+                        part &&
+                        typeof part === 'object' &&
+                        (part.type === 'input_audio' || part.type === 'audio' || part.type === 'audio_attachment')
+                );
+            const hasTextLikePart = contentParts.some(
+                (part) =>
+                    part &&
+                    typeof part === 'object' &&
+                    ['input_text', 'output_text', 'text', 'input_audio.transcription'].includes(part.type) &&
+                    typeof (part.text || part.transcript || part.value) === 'string'
+            );
+
+            if (hasAudioOnly && !hasTextLikePart) {
+                text = '';
             }
-            appendUserTranscriptSegment(text, { done: true, source: 'realtime' });
+
+            if ((role === 'user' || role === 'candidate') && text) {
+                if (/^input_audio$/i.test(text)) {
+                    text = '';
+                }
+            }
+
+            if ((role === 'user' || role === 'candidate') && text) {
+                handleUserTranscriptChunk(text, { finalize: isFinal });
+            } else if ((role === 'assistant' || role === 'coach') && text && isFinal) {
+                // Avoid duplicating existing streaming updates
+                if (!state.voice.agentStream) {
+                    const res = appendVoiceMessage('agent', text, { stream: false });
+                    // Apply formatting to the newly created agent bubble
+                    try {
+                        const el = res && res.wrapper && res.wrapper.querySelector('p');
+                        if (el) {
+                            const html = renderCoachTranscriptHtml(text);
+                            if (html) el.innerHTML = html;
+                        }
+                    } catch (_) {}
+                    const idx = state.currentQuestionIndex;
+                    const persistIdx = Number.isInteger(idx) ? idx : null;
+                    persistVoiceMessage('agent', text, { questionIndex: persistIdx });
+                    if (state.voice) { state.voice.lastFinalSpeaker = 'agent'; }
+                }
+            }
             break;
         }
         default: {
+            if (event && typeof event === 'object') {
+                const rawType = typeof event.type === 'string' ? event.type.toLowerCase() : '';
+                const roleCandidates = [
+                    event.role,
+                    event.source && event.source.role,
+                    event.participant && event.participant.role,
+                    event.delta && event.delta.role,
+                    event.delta && event.delta.source && event.delta.source.role,
+                ]
+                    .filter(Boolean)
+                    .map((role) => String(role).toLowerCase());
+
+                const fromUserRole = roleCandidates.some((role) => role === 'user' || role === 'candidate');
+                const looksLikeUserInput =
+                    rawType.includes('input_audio') ||
+                    rawType.includes('speech') ||
+                    rawType.includes('microphone');
+
+                if (fromUserRole || looksLikeUserInput) {
+                    const fallbackTranscript =
+                        event.transcript ||
+                        (event.delta && event.delta.transcript) ||
+                        (Array.isArray(event.deltas) ? event.deltas.map((d) => d.transcript).join(' ') : '');
+                    if (fallbackTranscript) {
+                        handleUserTranscriptChunk(fallbackTranscript, { finalize: true });
+                        break;
+                    }
+                }
+            }
             if (event.type && event.type.startsWith('response.audio')) {
                 return;
             }
@@ -916,7 +1047,8 @@ function handleVoiceEvent(event) {
 // Send a brief agent acknowledgement via realtime channel
 function speakAgent(text) {
     try {
-        if (!state.voice?.dataChannel || state.voice.dataChannel.readyState !== 'open') return;
+        const channel = state.voice && state.voice.dataChannel;
+        if (!channel || channel.readyState !== 'open') return;
         const payload = {
             type: 'response.create',
             response: {
@@ -924,7 +1056,7 @@ function speakAgent(text) {
                 instructions: text,
             },
         };
-        state.voice.dataChannel.send(JSON.stringify(payload));
+        channel.send(JSON.stringify(payload));
     } catch (e) {
         // no-op
     }
@@ -942,12 +1074,10 @@ async function triggerMemorize({ keyword = false } = {}) {
         return;
     }
 
-    // Debounce repeat triggers per question
     const now = Date.now();
     state.voice._lastMemorize = state.voice._lastMemorize || {};
     const last = state.voice._lastMemorize[idx] || 0;
     if (now - last < 6000) {
-        // skip duplicates within 6s
         return;
     }
     state.voice._lastMemorize[idx] = now;
@@ -956,13 +1086,16 @@ async function triggerMemorize({ keyword = false } = {}) {
         const res = await fetch(`/session/${state.sessionId}/voice-transcript/memorize`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ question_index: idx, summarize: true, metadata: { trigger: keyword ? 'voice_keyword' : 'ui_button' } }),
+            body: JSON.stringify({
+                question_index: idx,
+                summarize: true,
+                metadata: { trigger: keyword ? 'voice_keyword' : 'ui_button' },
+            }),
         });
         if (!res.ok) {
             const errText = await res.text();
             throw new Error(errText || 'Memorize failed');
         }
-        const data = await res.json();
         appendVoiceMessage('system', 'Saved to your knowledge pool.');
         speakAgent('Got it — I will remember that.');
     } catch (e) {
@@ -971,64 +1104,79 @@ async function triggerMemorize({ keyword = false } = {}) {
     }
 }
 
-if (rememberBtn) {
-    rememberBtn.addEventListener('click', () => triggerMemorize({ keyword: false }));
-}
-
-// Handle agent name input + persistence
-if (agentNameInput) {
-    // Initialize from state/localStorage
-    agentNameInput.value = state.agentName || '';
-    agentNameInput.addEventListener('change', () => {
-        const val = (agentNameInput.value || '').trim();
-        state.agentName = val || 'Coach';
-        try { localStorage.setItem('agentName', state.agentName); } catch (e) {}
-        appendVoiceMessage('system', `Agent name set to ${state.agentName}.`);
+// Build simple HTML for coach transcript lines using STAR + I cues
+function renderCoachTranscriptHtml(text) {
+    if (!text) return '';
+    let t = String(text).trim();
+    // Trim generic preface up to first STAR+I label if present
+    try {
+        const firstIdx = t.search(/\b(Situation|Task|Action|Result|Impact)\s*:/i);
+        if (firstIdx > 0) t = t.slice(firstIdx);
+    } catch (_) {}
+    // Escape HTML then inject bold labels with line breaks
+    let html = escapeHtml(t);
+    html = html.replace(/\b(Situation|Task|Action|Result|Impact)\s*:/gi, function(_, label){
+        return (html.startsWith('<strong>') ? '' : '<br>') + '<strong>' + label.charAt(0).toUpperCase() + label.slice(1).toLowerCase() + ':</strong>';
     });
+    // Ensure no leading <br>
+    html = html.replace(/^<br>/, '');
+    return html;
 }
 
-// Coach persona selector
-if (coachPersonaSelect) {
-    coachPersonaSelect.value = state.coachPersona || 'discovery';
-    coachPersonaSelect.addEventListener('change', async () => {
-        const selected = (coachPersonaSelect.value || '').trim().toLowerCase();
-        const allowed = ['ruthless', 'helpful', 'discovery'];
-        const nextPersona = allowed.includes(selected) ? selected : 'discovery';
-        const prevPersona = state.coachPersona || 'discovery';
+function hydrateVoiceMessagesFromSession(sessionData) {
+    if (!sessionData) {
+        return;
+    }
+    if (!state.voice) {
+        state.voice = createInitialVoiceState();
+    }
+    clearVoiceTranscript();
 
-        if (nextPersona === prevPersona && state.sessionId) {
+    const transcripts = sessionData.voice_transcripts || {};
+    state.voice.transcriptsByIndex = {};
+    Object.entries(transcripts).forEach(([key, value]) => {
+        const numericKey = Number.isNaN(Number(key)) ? key : Number(key);
+        state.voice.transcriptsByIndex[numericKey] = value;
+    });
+
+    const messages = Array.isArray(sessionData.voice_messages) ? sessionData.voice_messages : [];
+    messages.forEach((msg) => {
+        if (!msg || !msg.text) {
             return;
         }
-
-        const applyPersona = (value) => {
-            state.coachPersona = value;
-            try { localStorage.setItem('coachPersona', value); } catch (e) {}
-            upsertSavedSession({ id: state.sessionId, name: state.sessionName, updated_at: new Date().toISOString() });
-            appendVoiceMessage('system', `Coach persona set to ${value}.`);
-            logUiEvent('persona.change', { persona: value, persisted: Boolean(state.sessionId) });
-        };
-
-        if (!state.sessionId) {
-            applyPersona(nextPersona);
-            return;
-        }
-
-        try {
-            const res = await fetch(`/session/${state.sessionId}/coach`, {
-                method: 'PATCH',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ persona: nextPersona })
-            });
-            if (!res.ok) {
-                throw new Error(`Failed to update coach persona (${res.status})`);
+        const role = (msg.role || 'system');
+        const displayRole = voiceRoleToDisplay[role] || role;
+        const last = state.voice.messages && state.voice.messages[state.voice.messages.length - 1];
+        if (displayRole === 'user' && last && last.role === 'user' && !msg.stream) {
+            const wrapper = voiceTranscript && voiceTranscript.lastElementChild;
+            if (wrapper) {
+                const p = wrapper.querySelector('p');
+                if (p) {
+                    const joined = (last.text ? (last.text + ' ' + msg.text) : msg.text).trim();
+                    p.textContent = joined;
+                    last.text = joined;
+                    return;
+                }
             }
-            applyPersona(nextPersona);
-        } catch (error) {
-            console.error('Unable to update coach persona:', error);
-            logUiEvent('persona.error', { targetPersona: nextPersona, message: error.message });
-            state.coachPersona = prevPersona;
-            coachPersonaSelect.value = prevPersona;
-            appendVoiceMessage('system', 'Unable to update coach persona. Reverting to previous selection.');
+        }
+        const result = appendVoiceMessage(role, msg.text, { stream: !!msg.stream });
+        if (result && state.voice.messages[result.entryIndex]) {
+            if (msg.timestamp) {
+                state.voice.messages[result.entryIndex].timestamp = msg.timestamp;
+            }
+            if (typeof msg.question_index === 'number') {
+                state.voice.messages[result.entryIndex].question_index = msg.question_index;
+            }
+            // Apply STAR+I formatting to hydrated Coach bubbles for consistency
+            try {
+                if (role === 'coach' || role === 'agent') {
+                    const p = result.wrapper && result.wrapper.querySelector('p');
+                    if (p) {
+                        const html = renderCoachTranscriptHtml(msg.text);
+                        if (html) p.innerHTML = html;
+                    }
+                }
+            } catch (_) { /* formatting is best-effort */ }
         }
     });
 }
@@ -1041,18 +1189,14 @@ async function startVoiceInterview() {
 
     if (state.voice.peer) {
         console.debug('Voice interview already active');
-        logUiEvent('voice.session.duplicate', { connectionState: state.voice.peer.connectionState });
         return;
     }
 
     setVoiceControls(true);
+    setVoiceLayout(true);
     updateVoiceStatus('Connecting...', 'pending');
     clearVoiceTranscript();
     appendVoiceMessage('system', '--- Starting new voice session ---');
-    logUiEvent('voice.session.start', {
-        persona: state.coachPersona || 'discovery',
-        agentName: state.agentName || 'Coach',
-    });
 
     try {
         const response = await fetch('/voice/session', {
@@ -1063,7 +1207,7 @@ async function startVoiceInterview() {
             body: JSON.stringify({
                 session_id: state.sessionId,
                 agent_name: state.agentName || 'Coach',
-                persona: state.coachPersona || 'discovery'
+                persona: state.coachPersona || 'discovery',
             })
         });
 
@@ -1096,11 +1240,19 @@ async function startVoiceInterview() {
 
         dataChannel.onopen = () => {
             updateVoiceStatus('Live', 'live');
+            // Only start browser ASR if explicitly enabled and not suppressed
+            if (
+                state.voice &&
+                state.voice.config &&
+                state.voice.config.useBrowserAsr &&
+                !state.voice.suppressBrowserAsr
+            ) {
+                startBrowserAsrIfAvailable();
+            }
             const openingQuestion =
                 state.questions[state.currentQuestionIndex] ||
                 state.questions[0] ||
                 'Tell me about yourself.';
-            logUiEvent('voice.session.live', { openingQuestion });
 
             try {
                 dataChannel.send(JSON.stringify({
@@ -1119,26 +1271,21 @@ async function startVoiceInterview() {
             if (peer.connectionState !== 'closed') {
                 updateVoiceStatus('Voice channel closed', 'idle');
             }
-            logUiEvent('voice.session.channel.closed', {
-                connectionState: peer.connectionState,
-                readyState: dataChannel.readyState,
-            });
         };
 
         peer.onconnectionstatechange = () => {
             if (peer.connectionState === 'connected') {
                 updateVoiceStatus('Live', 'live');
-                logUiEvent('voice.session.connection', { state: 'connected' });
             } else if (['disconnected', 'failed'].includes(peer.connectionState)) {
                 updateVoiceStatus('Disconnected', 'error');
                 stopVoiceInterview({ silent: true, preserveStatus: true });
-                logUiEvent('voice.session.connection', { state: peer.connectionState });
             }
         };
 
         const localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
         state.voice.localStream = localStream;
         localStream.getTracks().forEach(track => peer.addTrack(track, localStream));
+        startVoiceActivityMonitor(localStream);
 
         peer.ontrack = (event) => {
             if (!voiceAudio) {
@@ -1149,10 +1296,7 @@ async function startVoiceInterview() {
             if (voiceAudio.srcObject !== remoteStream) {
                 voiceAudio.srcObject = remoteStream;
                 voiceAudio.classList.remove('hidden');
-                voiceAudio.play().catch(err => {
-                    console.debug('Autoplay blocked:', err);
-                    logUiEvent('voice.audio.autoplay_blocked', { message: err.message });
-                });
+                voiceAudio.play().catch(err => console.debug('Autoplay blocked:', err));
             }
         };
 
@@ -1183,14 +1327,17 @@ async function startVoiceInterview() {
         appendVoiceMessage('system', `Voice session error: ${error.message}`);
         updateVoiceStatus('Connection failed', 'error');
         stopVoiceInterview({ silent: true, preserveStatus: true });
+        if (error && (error.name === 'NotAllowedError' || error.name === 'SecurityError')) {
+            setVoiceActivityIndicator('muted');
+        } else if (error && (error.name === 'NotFoundError' || error.name === 'NotReadableError')) {
+            setVoiceActivityIndicator('unsupported');
+        }
         setVoiceControls(false);
-        logUiEvent('voice.session.error', { message: error.message });
     }
 }
 
 function stopVoiceInterview(options = {}) {
     const { silent = false, preserveStatus = false } = options;
-    logUiEvent('voice.session.stop', { silent, preserveStatus });
 
     if (state.voice.dataChannel) {
         try {
@@ -1217,6 +1364,8 @@ function stopVoiceInterview(options = {}) {
         voiceAudio.classList.add('hidden');
     }
 
+    stopVoiceActivityMonitor();
+    stopBrowserAsr();
     state.voice = createInitialVoiceState();
 
     if (!preserveStatus) {
@@ -1224,6 +1373,72 @@ function stopVoiceInterview(options = {}) {
     }
 
     setVoiceControls(false);
+    setVoiceLayout(false);
+    try { updateVoiceSubmitAvailability(); } catch (_) {}
+}
+
+function updateVoiceSubmitAvailability() {
+    if (!submitVoiceBtn || !state || !state.voice) return;
+    const idx = state.currentQuestionIndex;
+    const t = Number.isInteger(idx) && state.voice.transcriptsByIndex
+        ? (state.voice.transcriptsByIndex[idx] || '')
+        : '';
+    const ready = typeof t === 'string' && t.trim().length >= 10; // minimal threshold
+    submitVoiceBtn.disabled = !ready;
+    submitVoiceBtn.classList.toggle('opacity-50', !ready);
+    submitVoiceBtn.classList.toggle('cursor-not-allowed', !ready);
+}
+
+async function handleVoiceAnswerSubmission() {
+    if (!state || !state.sessionId) {
+        alert('Start or resume a session first.');
+        return;
+    }
+    const idx = state.currentQuestionIndex;
+    const question = state.questions[idx];
+    const transcript = (state.voice && state.voice.transcriptsByIndex && Number.isInteger(idx))
+        ? (state.voice.transcriptsByIndex[idx] || '').trim()
+        : '';
+    if (!transcript) {
+        alert('No voice transcript available yet. Speak your answer, then submit.');
+        return;
+    }
+    if (state.isRecording) {
+        try { stopRecording(); } catch (_) {}
+    }
+    const orig = submitVoiceBtn ? submitVoiceBtn.textContent : '';
+    if (submitVoiceBtn) { submitVoiceBtn.disabled = true; submitVoiceBtn.textContent = 'Submitting…'; }
+    try {
+        const res = await fetch('/evaluate-answer', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                session_id: state.sessionId,
+                question,
+                answer: transcript,
+                voice_transcript: transcript,
+            })
+        });
+        if (!res.ok) {
+            const errText = await res.text();
+            throw new Error(errText || 'Failed to submit voice answer');
+        }
+        const data = await res.json();
+        const evaluation = data && data.evaluation ? data.evaluation : null;
+        if (evaluation) {
+            state.answers.push({ question, answer: transcript });
+            state.evaluations.push(evaluation);
+            displayFeedback(evaluation);
+        } else {
+            alert('No evaluation returned.');
+        }
+    } catch (err) {
+        console.error('Voice submit error:', err);
+        alert('Unable to submit voice answer.');
+    } finally {
+        if (submitVoiceBtn) { submitVoiceBtn.textContent = orig; }
+        updateVoiceSubmitAvailability();
+    }
 }
 
 // Speech Recognition Setup
@@ -1243,73 +1458,55 @@ function setupSpeechRecognition() {
     // Add the mic button if not already present
     createMicButton();
     
-    // Handle recognition results
+    // Handle recognition results (browser ASR fallback)
     state.recognition.onresult = (event) => {
         let interimTranscript = '';
         let finalTranscript = '';
         let finalConfidence = null;
-
+        
         for (let i = event.resultIndex; i < event.results.length; ++i) {
-            const result = event.results[i];
-            if (!result || result.length === 0) {
-                continue;
-            }
-            const { transcript, confidence } = result[0];
-            if (result.isFinal) {
-                finalTranscript += transcript;
-                if (typeof confidence === 'number') {
-                    finalConfidence = confidence;
+            if (event.results[i].isFinal) {
+                finalTranscript += event.results[i][0].transcript;
+                if (typeof event.results[i][0].confidence === 'number') {
+                    finalConfidence = event.results[i][0].confidence;
                 }
             } else {
-                interimTranscript += transcript;
+                interimTranscript += event.results[i][0].transcript;
             }
         }
-
-        const existingAnswer = answerInput.value || '';
+        
         if (finalTranscript) {
-            const appendedAnswer = existingAnswer ? `${existingAnswer} ${finalTranscript}` : finalTranscript;
-            answerInput.value = appendedAnswer.trim();
+            // Append to textarea instead of replacing
+            answerInput.value += ' ' + finalTranscript;
+            if (state.voice && state.voice.config && state.voice.config.useBrowserAsr && !state.voice.suppressBrowserAsr) {
+                try { handleUserTranscriptChunk(finalTranscript, { finalize: true, source: 'browser_asr', confidence: finalConfidence }); } catch (_) {}
+            }
+        } else if (interimTranscript) {
+            if (state.voice && state.voice.config && state.voice.config.useBrowserAsr && !state.voice.suppressBrowserAsr) {
+                try { handleUserTranscriptChunk(interimTranscript, { finalize: false, source: 'browser_asr' }); } catch (_) {}
+            }
         }
-
-        const voiceState = state.voice;
-        const transcriptReady = Boolean(voiceTranscript);
-        const voiceSessionActive = Boolean(
-            voiceState &&
-            transcriptReady &&
-            (voiceState.peer || voiceState.dataChannel)
-        );
-
-        if (!voiceSessionActive) {
-            return;
-        }
-
-        const stream = voiceState.userStreamingMessage;
-        const browserStreamActive = Boolean(stream && stream.source === 'browser_asr');
-        const now = Date.now();
-        const lastRealtimeTs = voiceState.lastRealtimeUserTranscriptAt || 0;
-        const realtimeFresh = lastRealtimeTs && (now - lastRealtimeTs < 1200);
-        const shouldUseFallback = browserStreamActive || !realtimeFresh;
-
-        if (interimTranscript && shouldUseFallback) {
-            appendUserTranscriptSegment(interimTranscript, { done: false, source: 'browser_asr' });
-        }
-
-        if (finalTranscript && shouldUseFallback) {
-            appendUserTranscriptSegment(finalTranscript, {
-                done: true,
-                source: 'browser_asr',
-                confidence: finalConfidence,
-            });
-        }
+    };
+    
+    state.recognition.onspeechstart = () => {
+        setVoiceActivityIndicator('speaking');
+    };
+    state.recognition.onspeechend = () => {
+        setVoiceActivityIndicator('listening');
     };
     
     state.recognition.onerror = (event) => {
         console.error('Speech recognition error', event.error);
-        stopRecording();
+        stopBrowserAsr();
     };
     
     state.recognition.onend = () => {
-        stopRecording();
+        state.isRecording = false;
+        state.voice.browserAsrActive = false;
+        // When voice session is live, attempt to restart for continuous capture
+        if (state.voice && state.voice.peer && state.voice.dataChannel && state.voice.config && state.voice.config.useBrowserAsr && !state.voice.suppressBrowserAsr) {
+            try { state.recognition.start(); state.isRecording = true; state.voice.browserAsrActive = true; } catch (_) {}
+        }
     };
     
     return true;
@@ -1368,6 +1565,7 @@ function startRecording() {
         try {
             state.recognition.start();
             state.isRecording = true;
+            if (state.voice) { state.voice.browserAsrActive = true; }
             
             // Update UI
             const micButton = document.getElementById('mic-button');
@@ -1392,6 +1590,7 @@ function stopRecording() {
     if (state.recognition && state.isRecording) {
         state.recognition.stop();
         state.isRecording = false;
+        if (state.voice) { state.voice.browserAsrActive = false; }
         
         // Update UI
         const micButton = document.getElementById('mic-button');
@@ -1408,6 +1607,29 @@ function stopRecording() {
     }
 }
 
+function startBrowserAsrIfAvailable() {
+    try {
+        if (!state.recognition) {
+            if (!setupSpeechRecognition()) return;
+        }
+        state.recognition.start();
+        state.isRecording = true;
+        if (state.voice) { state.voice.browserAsrActive = true; }
+    } catch (e) {
+        // Some browsers require a user gesture; ignore failures
+    }
+}
+
+function stopBrowserAsr() {
+    try {
+        if (state.recognition) {
+            state.recognition.stop();
+        }
+    } catch (_) {}
+    state.isRecording = false;
+    if (state.voice) { state.voice.browserAsrActive = false; }
+}
+
 // Event listeners
 document.addEventListener('DOMContentLoaded', () => {
     setupEventListeners();
@@ -1416,7 +1638,161 @@ document.addEventListener('DOMContentLoaded', () => {
     updateVoiceStatus('Offline', 'idle');
     setVoiceControls(false);
     setVoiceEnabled(false);
-    updateResumeControlsVisibility({ forceSync: true });
+    refreshSessionsList(state.sessionId);
+        refreshSwitcherList();
+    initVoiceSelector();
+    // Initialize coach level select/save (loads current level on active session)
+    (async () => { try { await initCoachLevelSelector(); } catch (_) {} })();
+    // Initialize voice settings toggles
+    if (toggleBrowserAsr) {
+        toggleBrowserAsr.checked = !!(state.voice && state.voice.config && state.voice.config.useBrowserAsr);
+        toggleBrowserAsr.addEventListener('change', () => {
+            if (state.voice && state.voice.config) {
+                state.voice.config.useBrowserAsr = !!toggleBrowserAsr.checked;
+                if (!toggleBrowserAsr.checked) {
+                    stopBrowserAsr();
+                } else if (state.voice.peer && state.voice.dataChannel) {
+                    startBrowserAsrIfAvailable();
+                }
+            }
+        });
+    }
+    if (toggleShowMetadata) {
+        toggleShowMetadata.checked = !!(state.voice && state.voice.config && state.voice.config.showMetadata);
+        toggleShowMetadata.addEventListener('change', () => {
+            if (state.voice && state.voice.config) {
+                state.voice.config.showMetadata = !!toggleShowMetadata.checked;
+            }
+        });
+    }
+    if (exportTranscriptBtn) {
+        exportTranscriptBtn.addEventListener('click', exportFullTranscript);
+    }
+    if (submitVoiceBtn) {
+        submitVoiceBtn.addEventListener('click', handleVoiceAnswerSubmission);
+        try { updateVoiceSubmitAvailability(); } catch (_) {}
+    }
+    if (muteVoiceBtn) {
+        muteVoiceBtn.addEventListener('click', toggleMuteVoice);
+    }
+    if (newInterviewBtn) {
+        newInterviewBtn.addEventListener('click', startNewInterviewFlow);
+    }
+    if (openSessionsBtn && sessionsModal) {
+        openSessionsBtn.addEventListener('click', async () => {
+            await refreshSessionsModalList('');
+            sessionsModal.classList.remove('hidden');
+        });
+    }
+    if (openSettingsBtn && voiceSettingsDrawer) {
+        openSettingsBtn.addEventListener('click', async () => {
+            await populateVoiceSettingsDrawer();
+            voiceSettingsDrawer.classList.remove('hidden');
+        });
+    }
+    if (sessionsCloseBtn && sessionsModal) {
+        sessionsCloseBtn.addEventListener('click', () => sessionsModal.classList.add('hidden'));
+    }
+    if (sessionsRefresh) {
+        sessionsRefresh.addEventListener('click', async () => refreshSessionsModalList(sessionsSearch && sessionsSearch.value || ''));
+    }
+    if (sessionsSearch) {
+        sessionsSearch.addEventListener('input', async () => refreshSessionsModalList(sessionsSearch.value || ''));
+    }
+    if (sessionsLoadBtn) {
+        sessionsLoadBtn.addEventListener('click', async () => {
+            const id = sessionsModalSelect && sessionsModalSelect.value;
+            if (!id) return;
+            sessionsModal.classList.add('hidden');
+            await resumeSavedSessionById(id);
+        });
+    }
+    if (sessionsRenameBtn) {
+        sessionsRenameBtn.addEventListener('click', async () => {
+            const id = sessionsModalSelect && sessionsModalSelect.value;
+            const name = sessionsRenameInput && sessionsRenameInput.value.trim();
+            if (!id || !name) return alert('Select a session and enter a new name.');
+            try {
+                const r = await fetch(`/session/${id}/name`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) });
+                if (!r.ok) throw new Error(await r.text());
+                sessionsRenameInput.value = '';
+                await refreshSessionsModalList(sessionsSearch && sessionsSearch.value || '');
+            } catch (err) { alert(err.message || 'Unable to rename'); }
+        });
+    }
+    if (sessionsDeleteBtn) {
+        sessionsDeleteBtn.addEventListener('click', async () => {
+            const id = sessionsModalSelect && sessionsModalSelect.value;
+            if (!id) return;
+            if (!confirm('Delete this session permanently?')) return;
+            try {
+                const r = await fetch(`/session/${id}`, { method: 'DELETE' });
+                if (!r.ok && r.status !== 404) throw new Error(await r.text());
+                await refreshSessionsModalList(sessionsSearch && sessionsSearch.value || '');
+                await refreshSessionsList();
+                await refreshSwitcherList();
+            } catch (err) { alert(err.message || 'Unable to delete'); }
+        });
+    }
+    if (openQuestionDrawerBtn && questionDrawer) {
+        openQuestionDrawerBtn.addEventListener('click', () => {
+            buildQuestionRail();
+            questionDrawer.classList.remove('hidden');
+        });
+    }
+    if (closeQuestionDrawerBtn && questionDrawer) {
+        closeQuestionDrawerBtn.addEventListener('click', () => questionDrawer.classList.add('hidden'));
+    }
+    if (prevQuestionBtn) prevQuestionBtn.addEventListener('click', () => { if (state.currentQuestionIndex > 0) displayQuestion(state.currentQuestionIndex - 1); });
+    if (nextQuestionFooterBtn) nextQuestionFooterBtn.addEventListener('click', handleNextQuestion);
+    if (markReviewBtn) markReviewBtn.addEventListener('click', toggleMarkForReview);
+    if (openVoiceSettingsBtn && voiceSettingsDrawer) {
+        openVoiceSettingsBtn.addEventListener('click', async () => {
+            await populateVoiceSettingsDrawer();
+            voiceSettingsDrawer.classList.remove('hidden');
+        });
+    }
+    if (closeVoiceSettingsBtn && voiceSettingsDrawer) {
+        closeVoiceSettingsBtn.addEventListener('click', () => voiceSettingsDrawer.classList.add('hidden'));
+    }
+    // Drawer: preview and save
+    if (voicePreviewBtn2 && voiceSelect2 && voicePreviewAudio2) {
+        voicePreviewBtn2.addEventListener('click', async () => {
+            await populateVoiceSettingsDrawer();
+            const opt = voiceSelect2.options[voiceSelect2.selectedIndex];
+            let url = opt && opt.dataset.previewUrl;
+            if (!url && opt && opt.value) url = `/voices/preview/${encodeURIComponent(opt.value)}`;
+            if (!url) return alert('No preview available for this voice.');
+            try {
+                voicePreviewAudio2.src = url;
+                voicePreviewAudio2.classList.remove('hidden');
+                await voicePreviewAudio2.play().catch(() => {});
+            } catch (_) {}
+        });
+    }
+    if (voiceSaveBtn2 && voiceSelect2) {
+        voiceSaveBtn2.addEventListener('click', async () => {
+            if (!state.sessionId) return alert('Start or resume a session first.');
+            const voiceId = voiceSelect2.value;
+            try {
+                const r = await fetch(`/session/${state.sessionId}/voice`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ voice_id: voiceId }) });
+                if (!r.ok) throw new Error(await r.text());
+                if (voiceSelect) voiceSelect.value = voiceId;
+                // Offer to apply immediately by restarting the voice session
+                let applied = false;
+                if (state.voice && state.voice.peer) {
+                    applied = confirm('Voice saved. Restart the voice session now to apply the new voice?');
+                    if (applied) {
+                        try { stopVoiceInterview({ silent: true }); } catch (_) {}
+                        setTimeout(() => startVoiceInterview(), 150);
+                    }
+                }
+                if (!applied) alert('Voice saved. New prompts will use this voice.');
+            } catch (err) {
+                alert(err.message || 'Unable to save voice');
+            }
+        });
+    }
 });
 
 window.addEventListener('beforeunload', () => {
@@ -1492,6 +1868,59 @@ function setupEventListeners() {
         stopVoiceBtn.addEventListener('click', () => stopVoiceInterview());
     }
 
+    if (rememberBtn) {
+        rememberBtn.addEventListener('click', () => triggerMemorize({ keyword: false }));
+    }
+
+    if (agentNameInput) {
+        agentNameInput.addEventListener('change', () => {
+            const val = (agentNameInput.value || '').trim();
+            state.agentName = val || 'Coach';
+            try { localStorage.setItem('agentName', state.agentName); } catch (_) {}
+            appendVoiceMessage('system', `Agent name set to ${state.agentName}.`);
+        });
+    }
+
+    if (coachPersonaSelect) {
+        coachPersonaSelect.addEventListener('change', async () => {
+            const selected = (coachPersonaSelect.value || '').trim().toLowerCase();
+            const allowed = ['ruthless', 'helpful', 'discovery'];
+            const nextPersona = allowed.includes(selected) ? selected : 'discovery';
+            const prevPersona = state.coachPersona || 'discovery';
+            if (nextPersona === prevPersona && state.sessionId) {
+                return;
+            }
+
+            const applyPersona = () => {
+                state.coachPersona = nextPersona;
+                try { localStorage.setItem('coachPersona', nextPersona); } catch (_) {}
+                appendVoiceMessage('system', `Coach persona set to ${nextPersona}.`);
+            };
+
+            if (!state.sessionId) {
+                applyPersona();
+                return;
+            }
+
+            try {
+                const res = await fetch(`/session/${state.sessionId}/coach`, {
+                    method: 'PATCH',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ persona: nextPersona })
+                });
+                if (!res.ok) {
+                    throw new Error(`Failed to update coach persona (${res.status})`);
+                }
+                applyPersona();
+            } catch (error) {
+                console.error('Unable to update coach persona:', error);
+                state.coachPersona = prevPersona;
+                coachPersonaSelect.value = prevPersona;
+                appendVoiceMessage('system', 'Unable to update coach persona. Reverting to previous selection.');
+            }
+        });
+    }
+
     if (switchSessionBtn) {
         switchSessionBtn.addEventListener('click', async (e) => {
             e.preventDefault();
@@ -1504,6 +1933,286 @@ function setupEventListeners() {
     if (viewDocsBtn) {
         viewDocsBtn.addEventListener('click', toggleDocsPanel);
     }
+}
+
+async function initVoiceSelector() {
+    try {
+        const voices = await ensureVoicesCatalog();
+        if (voiceSelect) {
+            while (voiceSelect.firstChild) voiceSelect.removeChild(voiceSelect.firstChild);
+            voices.forEach(v => {
+                const opt = document.createElement('option');
+                opt.value = v.id;
+                opt.textContent = v.label || v.id;
+                if (v.preview_url) opt.dataset.previewUrl = v.preview_url;
+                voiceSelect.appendChild(opt);
+            });
+        }
+        if (voicePreviewBtn && voiceSelect && voicePreviewAudio) {
+            const setPreviewLoading = (loading) => {
+                const orig = voicePreviewBtn.dataset.origLabel || voicePreviewBtn.textContent;
+                if (!voicePreviewBtn.dataset.origLabel) {
+                    voicePreviewBtn.dataset.origLabel = orig;
+                }
+                voicePreviewBtn.disabled = !!loading;
+                voicePreviewBtn.classList.toggle('opacity-50', !!loading);
+                voiceSelect.disabled = !!loading;
+                if (startVoiceBtn) startVoiceBtn.disabled = !!loading;
+                voicePreviewBtn.textContent = loading ? 'Loading…' : voicePreviewBtn.dataset.origLabel;
+            };
+
+            // Ensure UI is restored when preview finishes or errors
+            const attachAutoRestore = () => {
+                const restore = () => setPreviewLoading(false);
+                voicePreviewAudio.addEventListener('playing', restore, { once: true });
+                voicePreviewAudio.addEventListener('canplay', restore, { once: true });
+                voicePreviewAudio.addEventListener('error', restore, { once: true });
+                voicePreviewAudio.addEventListener('ended', restore, { once: true });
+            };
+
+            voicePreviewBtn.addEventListener('click', async (e) => {
+                e.preventDefault();
+                const opt = voiceSelect.options[voiceSelect.selectedIndex];
+                let url = opt && opt.dataset.previewUrl;
+                if (!url && opt && opt.value) url = `/voices/preview/${encodeURIComponent(opt.value)}`; // fallback
+                if (!url) {
+                    alert('No preview available for this voice.');
+                    return;
+                }
+                try {
+                    // UI loading state
+                    setPreviewLoading(true);
+                    attachAutoRestore();
+                    // Stop any current preview
+                    try { voicePreviewAudio.pause(); } catch (_) {}
+                    voicePreviewAudio.currentTime = 0;
+                    // Start new preview
+                    voicePreviewAudio.src = url;
+                    voicePreviewAudio.classList.remove('hidden');
+                    await voicePreviewAudio.play().catch(() => {});
+                } catch (_) {
+                    setPreviewLoading(false);
+                }
+            });
+        }
+        if (voiceSaveBtn && voiceSelect) {
+            voiceSaveBtn.addEventListener('click', async (e) => {
+                e.preventDefault();
+                if (!state.sessionId) {
+                    alert('Start or resume a session first.');
+                    return;
+                }
+                const voiceId = voiceSelect.value;
+                if (!voiceId) return;
+                try {
+                    const r = await fetch(`/session/${state.sessionId}/voice`, {
+                        method: 'PATCH',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ voice_id: voiceId })
+                    });
+                    if (!r.ok) {
+                        const detail = await r.text();
+                        throw new Error(detail || 'Failed to save voice');
+                    }
+                    // Mirror selection into the drawer select if present
+                    if (voiceSelect2) {
+                        voiceSelect2.value = voiceId;
+                    }
+                    // Offer to apply immediately by restarting the voice session
+                    let applied = false;
+                    if (state.voice && state.voice.peer) {
+                        applied = confirm('Voice saved. Restart the voice session now to apply the new voice?');
+                        if (applied) {
+                            try { stopVoiceInterview({ silent: true }); } catch (_) {}
+                            setTimeout(() => startVoiceInterview(), 150);
+                        }
+                    }
+                    if (!applied) alert('Voice saved. New prompts will use this voice.');
+                } catch (err) {
+                    alert(err.message || 'Unable to save voice');
+                }
+            });
+        }
+    } catch (err) {
+        console.warn('Voice catalog unavailable:', err);
+    }
+}
+
+// Shared voices loader with cache + retry
+let __voicesCache = null;
+let __voicesPromise = null;
+async function ensureVoicesCatalog(force = false) {
+    if (!force && __voicesCache && Array.isArray(__voicesCache) && __voicesCache.length > 0) {
+        return __voicesCache;
+    }
+    if (!force && __voicesPromise) return __voicesPromise;
+    __voicesPromise = (async () => {
+        const res = await fetch('/voices');
+        if (!res.ok) throw new Error('Failed to load voices');
+        const list = await res.json();
+        __voicesCache = Array.isArray(list) ? list : [];
+        return __voicesCache;
+    })().finally(() => {
+        __voicesPromise = null;
+    });
+    return __voicesPromise;
+}
+
+async function loadSessionDocuments(sessionId) {
+    if (!sessionId) return;
+    try {
+        const res = await fetch(`/session/${sessionId}/documents`);
+        if (!res.ok) throw new Error('Failed to load documents');
+        const data = await res.json();
+        state.resumeText = (data && data.resume_text) || '';
+        state.jobDescText = (data && data.job_desc_text) || '';
+        if (docsPanel && !docsPanel.classList.contains('hidden')) {
+            if (resumeDocEl) resumeDocEl.textContent = state.resumeText || '';
+            if (jobDocEl) jobDocEl.textContent = state.jobDescText || '';
+        }
+    } catch (err) {
+        console.error('Docs load error:', err);
+        throw err;
+    }
+}
+
+async function initCoachLevelSelector() {
+    if (!coachLevelSelect) return;
+    try {
+        if (state.sessionId) {
+            const r = await fetch(`/session/${state.sessionId}`);
+            if (r.ok) {
+                const data = await r.json();
+                const lvl = (data && data.coach_level) || 'level_1';
+                coachLevelSelect.value = lvl;
+            }
+        }
+    } catch (_) {}
+
+    if (coachLevelSaveBtn) {
+        coachLevelSaveBtn.addEventListener('click', async (e) => {
+            e.preventDefault();
+            if (!state.sessionId) {
+                alert('Start or resume a session first.');
+                return;
+            }
+            const lvl = coachLevelSelect.value || 'level_1';
+            try {
+                const r = await fetch(`/session/${state.sessionId}/coach-level`, {
+                    method: 'PATCH',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ level: lvl })
+                });
+                if (!r.ok) {
+                    const t = await r.text();
+                    throw new Error(t || 'Failed to save level');
+                }
+                alert('Coaching level saved. New prompts will use this level.');
+            } catch (err) {
+                alert(err.message || 'Unable to save level');
+            }
+        });
+    }
+}
+
+function exportFullTranscript() {
+    if (!state.sessionId) {
+        alert('Start a session first.');
+        return;
+    }
+    fetch(`/session/${state.sessionId}`)
+        .then(r => (r.ok ? r.json() : Promise.reject(new Error('Failed to load session'))))
+        .then(data => {
+            // Base conversation from persisted voice_messages
+            const msgs = Array.isArray(data.voice_messages) ? data.voice_messages.slice() : [];
+
+            // Some users report exports missing 'You' lines when only the
+            // per-question transcript (voice_transcripts) was captured. As a
+            // safety net, inject a synthetic 'You' entry for any question index
+            // that has a transcript but no candidate message persisted.
+            try {
+                const transcripts = (data && data.voice_transcripts) || {};
+                const hasCandidateByIdx = new Set(
+                    msgs
+                        .filter(m => m && (m.role === 'candidate' || m.role === 'user') && typeof m.question_index === 'number')
+                        .map(m => m.question_index)
+                );
+                Object.keys(transcripts).forEach(k => {
+                    const idx = Number(k);
+                    const text = (transcripts[k] || '').trim();
+                    if (!text) return;
+                    if (!hasCandidateByIdx.has(idx)) {
+                        msgs.push({ role: 'candidate', text, question_index: idx, timestamp: '' });
+                    }
+                });
+            } catch (_) { /* ignore fallback wiring issues */ }
+
+            // Sort messages: by timestamp when both present; otherwise by
+            // question_index and role order (You -> Coach -> System), stable by original order.
+            const roleRank = (m) => {
+                const r = (m.role || '').toLowerCase();
+                if (r === 'candidate' || r === 'user') return 0; // You
+                if (r === 'coach' || r === 'agent' || r === 'assistant') return 1; // Coach
+                if (r === 'system') return 2;
+                return 3;
+            };
+            const withIndex = msgs.map((m, i) => ({ ...m, _i: i }));
+            const hasTs = (m) => {
+                if (!m || !m.timestamp) return false;
+                const t = Date.parse(m.timestamp);
+                return !Number.isNaN(t);
+            };
+            withIndex.sort((a, b) => {
+                const aHas = hasTs(a);
+                const bHas = hasTs(b);
+                if (aHas && bHas) {
+                    return Date.parse(a.timestamp) - Date.parse(b.timestamp);
+                }
+                const qa = Number.isInteger(a.question_index) ? a.question_index : Number.POSITIVE_INFINITY;
+                const qb = Number.isInteger(b.question_index) ? b.question_index : Number.POSITIVE_INFINITY;
+                if (qa !== qb) return qa - qb;
+                const ra = roleRank(a);
+                const rb = roleRank(b);
+                if (ra !== rb) return ra - rb;
+                return a._i - b._i;
+            });
+
+            // Coalesce consecutive 'You' lines to mirror UI behavior
+            const coalesced = [];
+            for (const m of withIndex) {
+                const role = (m.role === 'coach' || m.role === 'agent') ? 'Coach' : (m.role === 'candidate' || m.role === 'user') ? 'You' : 'System';
+                if (coalesced.length > 0 && role === 'You' && coalesced[coalesced.length - 1].role === 'You') {
+                    // Merge text, preserve earliest timestamp
+                    const prev = coalesced[coalesced.length - 1];
+                    const joined = [prev.text, m.text].filter(Boolean).join(' ').trim();
+                    prev.text = joined;
+                    // Keep prev.timestamp as-is (earliest)
+                    continue;
+                }
+                coalesced.push({
+                    role,
+                    text: m.text || '',
+                    timestamp: m.timestamp || '',
+                });
+            }
+
+            // Format a simple, readable text export
+            const lines = [];
+            coalesced.forEach(m => {
+                const ts = m.timestamp ? new Date(m.timestamp).toISOString() : '';
+                const line = [ts, m.role + ':', m.text || ''].filter(Boolean).join(' ');
+                lines.push(line);
+            });
+            const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' });
+            const a = document.createElement('a');
+            a.href = URL.createObjectURL(blob);
+            a.download = `interview_transcript_${(state.sessionName || state.sessionId || 'session')}.txt`;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+        })
+        .catch(() => alert('Unable to export transcript.'));
 }
 
 async function renameSelectedSession() {
@@ -1528,110 +2237,119 @@ async function renameSelectedSession() {
             throw new Error(detail || 'Failed to rename session');
         }
         renameSessionInput.value = '';
-        upsertSavedSession({ id: selectedId, name: newName, updated_at: new Date().toISOString() });
-        invalidateRemoteSessionsCache();
-        if (state.sessionId === selectedId) {
-            state.sessionName = newName;
-            if (sessionNameEl) {
-                sessionNameEl.textContent = state.sessionName;
-            }
-            try { localStorage.setItem('interviewSessionName', state.sessionName || ''); } catch (e) {}
-        }
-        updateResumeControlsVisibility({ forceSync: true });
+        await refreshSessionsList(selectedId);
+        await refreshSwitcherList();
     } catch (err) {
         console.error('Error renaming session:', err);
         alert('Unable to rename session.');
     }
 }
 
-function refreshSessionsList(preselectId = null) {
+async function refreshSessionsList(preselectId = null) {
     if (!resumeActions || !sessionsSelect) {
         return;
     }
-
-    let items = loadSavedSessions();
-    if (!items.length) {
-        const fallback = fallbackSavedSessionFromLocalId();
-        if (fallback) {
-            items = [fallback];
-            upsertSavedSession(fallback);
+    try {
+        const res = await fetch('/sessions');
+        if (!res.ok) {
+            throw new Error('Failed to load sessions');
         }
-    }
-
-    sessionsSelect.innerHTML = '';
-    if (items.length > 0) {
-        items
-            .sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''))
-            .forEach(item => {
+        const items = await res.json();
+        sessionsSelect.innerHTML = '';
+        if (Array.isArray(items) && items.length > 0) {
+            items.forEach(item => {
                 const opt = document.createElement('option');
                 opt.value = item.id;
-                opt.textContent = item.name || `Session ${String(item.id).slice(0, 8)}`;
+                opt.textContent = `${item.name || 'Session'}${item.questions_count ? ` • ${item.questions_count} q` : ''}`;
                 sessionsSelect.appendChild(opt);
             });
-        const last = preselectId || localStorage.getItem('interviewSessionId');
-        if (last) {
-            sessionsSelect.value = last;
+            const last = preselectId || localStorage.getItem('interviewSessionId');
+            if (last) {
+                sessionsSelect.value = last;
+            }
+            resumeActions.classList.remove('hidden');
+            if (sessionsCount) {
+                sessionsCount.textContent = `${items.length} saved`;
+            }
+        } else {
+            // Fallback: if we have a last-used session, fetch it and populate a single option
+            const last = localStorage.getItem('interviewSessionId');
+            if (last) {
+                try {
+                    const sres = await fetch(`/session/${last}`);
+                    if (sres.ok) {
+                        const sdata = await sres.json();
+                        const opt = document.createElement('option');
+                        opt.value = sdata.session_id || last;
+                        const display = sdata.name || `Session ${String(last).slice(0, 8)}`;
+                        opt.textContent = display;
+                        sessionsSelect.appendChild(opt);
+                        sessionsSelect.value = last;
+                        resumeActions.classList.remove('hidden');
+                        if (sessionsCount) {
+                            sessionsCount.textContent = `1 saved`;
+                        }
+                        return; // done
+                    }
+                } catch (e) {
+                    // ignore and hide panel below
+                }
+            }
+            resumeActions.classList.add('hidden');
+            if (sessionsCount) {
+                sessionsCount.textContent = '';
+            }
         }
-        resumeActions.classList.remove('hidden');
-        if (sessionsCount) {
-            sessionsCount.textContent = `${items.length} saved`;
-        }
-        logUiEvent('session.list.refresh', { count: items.length });
-    } else {
+    } catch (err) {
+        console.debug('No saved sessions found yet.');
         resumeActions.classList.add('hidden');
-        if (sessionsCount) {
-            sessionsCount.textContent = '';
-        }
-        logUiEvent('session.list.clear', {});
     }
 }
 
-function updateResumeControlsVisibility(options = {}) {
+function updateResumeControlsVisibility() {
     if (!resumeActions) {
-        return Promise.resolve();
+        return;
     }
-    const { forceSync = false } = options;
     refreshSessionsList();
     refreshSwitcherList();
-    return syncSavedSessions({ force: forceSync })
-        .then(() => {
-            refreshSessionsList();
-            refreshSwitcherList();
-        })
-        .catch(() => {});
 }
 
 // Populate the switcher in the interview header
-function refreshSwitcherList() {
+async function refreshSwitcherList() {
     if (!switchSessionsSelect) return;
-    let items = loadSavedSessions();
-    if (!items.length) {
-        const fallback = fallbackSavedSessionFromLocalId();
-        if (fallback) {
-            items = [fallback];
-            upsertSavedSession(fallback);
-        }
-    }
-    switchSessionsSelect.innerHTML = '';
-    if (items.length > 0) {
-        items
-            .sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''))
-            .forEach(item => {
+    try {
+        const res = await fetch('/sessions');
+        if (!res.ok) throw new Error('Failed to load sessions');
+        const items = await res.json();
+        switchSessionsSelect.innerHTML = '';
+        if (Array.isArray(items) && items.length > 0) {
+            items.forEach(item => {
                 const opt = document.createElement('option');
                 opt.value = item.id;
-                opt.textContent = item.name || `Session ${String(item.id).slice(0, 8)}`;
+                opt.textContent = item.name || `Session ${String(item.id).slice(0,8)}`;
                 switchSessionsSelect.appendChild(opt);
             });
-        if (state.sessionId) {
-            switchSessionsSelect.value = state.sessionId;
+            if (state.sessionId) switchSessionsSelect.value = state.sessionId;
+        } else {
+            // Fallback to last-known or current
+            const last = localStorage.getItem('interviewSessionId');
+            const opt = document.createElement('option');
+            const val = last || state.sessionId;
+            if (val) {
+                opt.value = val;
+                opt.textContent = state.sessionName || `Session ${String(val).slice(0,8)}`;
+                switchSessionsSelect.appendChild(opt);
+            }
         }
-        logUiEvent('session.switcher.refresh', { count: items.length });
-    } else if (state.sessionId) {
-        const opt = document.createElement('option');
-        opt.value = state.sessionId;
-        opt.textContent = state.sessionName || `Session ${String(state.sessionId).slice(0, 8)}`;
-        switchSessionsSelect.appendChild(opt);
-        logUiEvent('session.switcher.refresh', { count: 1 });
+    } catch (err) {
+        // Fallback: ensure current session appears
+        switchSessionsSelect.innerHTML = '';
+        if (state.sessionId) {
+            const opt = document.createElement('option');
+            opt.value = state.sessionId;
+            opt.textContent = state.sessionName || `Session ${String(state.sessionId).slice(0,8)}`;
+            switchSessionsSelect.appendChild(opt);
+        }
     }
 }
 
@@ -1640,69 +2358,16 @@ function toggleDocsPanel() {
     if (!docsPanel || !state.sessionId) return;
     const willShow = docsPanel.classList.contains('hidden');
     if (willShow) {
+        // Show panel immediately with loading indicators
         docsPanel.classList.remove('hidden');
-        logUiEvent('docs.view.open', { sessionId: state.sessionId });
-        if (resumeDocEl) {
-            resumeDocEl.textContent = 'Loading stored resume…';
-        }
-        if (jobDocEl) {
-            jobDocEl.textContent = 'Loading stored job description…';
-        }
-        fetch(`/session/${state.sessionId}/documents`)
-            .then(r => (r.ok ? r.json() : Promise.reject(new Error('Failed to load documents'))))
-            .then(data => {
-                if (resumeDocEl) {
-                    const resume = data.resume || {};
-                    if (resume.present) {
-                        const stats = `${resume.words || 0} words • ${resume.characters || 0} characters`;
-                        resumeDocEl.textContent = '';
-                        const heading = document.createElement('div');
-                        heading.className = 'font-semibold text-indigo-700 text-sm mb-2';
-                        heading.textContent = `Resume Preview (${stats})`;
-                        const body = document.createElement('pre');
-                        body.className = 'whitespace-pre-wrap text-sm text-gray-800 max-h-64 overflow-y-auto';
-                        body.textContent = resume.text || resume.preview || '';
-                        resumeDocEl.appendChild(heading);
-                        resumeDocEl.appendChild(body);
-                    } else {
-                        resumeDocEl.textContent = 'No resume stored for this session.';
-                    }
-                }
-                if (jobDocEl) {
-                    const jobDoc = data.job_description || {};
-                    if (jobDoc.present) {
-                        const stats = `${jobDoc.words || 0} words • ${jobDoc.characters || 0} characters`;
-                        jobDocEl.textContent = '';
-                        const heading = document.createElement('div');
-                        heading.className = 'font-semibold text-indigo-700 text-sm mb-2';
-                        heading.textContent = `Job Description Preview (${stats})`;
-                        const body = document.createElement('pre');
-                        body.className = 'whitespace-pre-wrap text-sm text-gray-800 max-h-64 overflow-y-auto';
-                        body.textContent = jobDoc.text || jobDoc.preview || '';
-                        jobDocEl.appendChild(heading);
-                        jobDocEl.appendChild(body);
-                    } else {
-                        jobDocEl.textContent = 'No job description stored for this session.';
-                    }
-                }
-                const resume = data.resume || {};
-                const jobDoc = data.job_description || {};
-                logUiEvent('docs.view.ready', {
-                    resumePresent: Boolean(resume.present),
-                    resumeWords: resume.words || 0,
-                    jobPresent: Boolean(jobDoc.present),
-                    jobWords: jobDoc.words || 0,
-                });
-            })
-            .catch(err => {
-                console.error('Docs load error:', err);
-                if (resumeDocEl) resumeDocEl.textContent = 'Unable to load resume preview.';
-                if (jobDocEl) jobDocEl.textContent = 'Unable to load job description preview.';
-                logUiEvent('docs.view.error', { message: err.message });
-            });
+        if (resumeDocEl) resumeDocEl.textContent = state.resumeText || 'Loading resume…';
+        if (jobDocEl) jobDocEl.textContent = state.jobDescText || 'Loading job description…';
+        loadSessionDocuments(state.sessionId).catch(() => {
+            if (!state.resumeText && resumeDocEl) resumeDocEl.textContent = 'Unable to load resume.';
+            if (!state.jobDescText && jobDocEl) jobDocEl.textContent = 'Unable to load job description.';
+        });
     } else {
         docsPanel.classList.add('hidden');
-        logUiEvent('docs.view.close', { sessionId: state.sessionId });
     }
 }
 
@@ -1716,10 +2381,6 @@ async function resumeSavedSession(sessionIdOverride = null) {
         updateResumeControlsVisibility();
         return;
     }
-
-    await syncSavedSessions().catch(() => {});
-    const savedMeta = getSavedSession(savedSessionId);
-    logUiEvent('session.resume.request', { sessionId: savedSessionId });
 
     try {
         stopVoiceInterview({ silent: true });
@@ -1744,17 +2405,21 @@ async function resumeSavedSession(sessionIdOverride = null) {
 
         state = createInitialState();
         state.sessionId = data.session_id;
-        state.sessionName = data.name || (savedMeta && savedMeta.name) || null;
+        state.sessionName = data.name || null;
         state.questions = data.questions || [];
         state.answers = data.answers || [];
         state.evaluations = data.evaluations || [];
-        // Sync coach persona from server or localStorage fallback
-        state.coachPersona = (data.coach_persona || localStorage.getItem('coachPersona') || 'discovery');
-        if (coachPersonaSelect) coachPersonaSelect.value = state.coachPersona;
+        state.coachLevel = (data && data.coach_level) || state.coachLevel;
+        state.coachPersona = (data && data.coach_persona) || state.coachPersona;
+        state.agentName = (data && data.agent_name) || state.agentName;
+        const savedVoiceId = data && data.voice_settings && data.voice_settings.voice_id;
+        if (savedVoiceId) state.voice.selectedVoiceId = savedVoiceId;
+        await loadSessionDocuments(state.sessionId).catch(() => {});
+        syncVoiceSettingsSummary();
         localStorage.setItem('interviewSessionId', state.sessionId);
-        try { localStorage.setItem('interviewSessionName', state.sessionName || ''); } catch (e) {}
-        upsertSavedSession({ id: state.sessionId, name: state.sessionName, updated_at: new Date().toISOString() });
-        updateResumeControlsVisibility();
+        updateRememberAvailability();
+        if (coachPersonaSelect) coachPersonaSelect.value = state.coachPersona || 'discovery';
+        if (agentNameInput) agentNameInput.value = state.agentName || 'Coach';
 
         const persistedIndex = typeof data.current_question_index === 'number'
             ? data.current_question_index
@@ -1763,6 +2428,8 @@ async function resumeSavedSession(sessionIdOverride = null) {
         state.currentQuestionIndex = clampedIndex >= state.questions.length && state.questions.length > 0
             ? state.questions.length - 1
             : clampedIndex;
+
+        hydrateVoiceMessagesFromSession(data);
 
         if (sessionNameEl) {
             sessionNameEl.textContent = state.sessionName || `Session ${String(state.sessionId).slice(0, 8)}`;
@@ -1779,15 +2446,6 @@ async function resumeSavedSession(sessionIdOverride = null) {
         const hasQuestions = state.questions.length > 0;
         setVoiceEnabled(hasQuestions);
         updateVoiceStatus(hasQuestions ? 'Ready for voice coaching' : 'Offline', 'idle');
-        clearVoiceTranscript();
-        hydrateVoiceTranscriptFromSession(data);
-
-        logUiEvent('session.resume.success', {
-            sessionId: state.sessionId,
-            name: state.sessionName,
-            questionCount: state.questions.length,
-            currentIndex: state.currentQuestionIndex,
-        });
 
         if (!hasQuestions) {
             if (interviewContainer) {
@@ -1814,10 +2472,8 @@ async function resumeSavedSession(sessionIdOverride = null) {
         updateResumeControlsVisibility();
     } catch (error) {
         console.error('Error resuming session:', error);
-        logUiEvent('session.resume.error', { sessionId: savedSessionId, message: error.message });
         alert('Unable to resume the saved session. It may have expired or been removed.');
         localStorage.removeItem('interviewSessionId');
-        removeSavedSession(savedSessionId);
         updateResumeControlsVisibility();
         if (loadingSection) {
             loadingSection.classList.add('hidden');
@@ -1848,7 +2504,6 @@ async function clearSavedSession() {
         return;
     }
 
-    logUiEvent('session.delete.request', { sessionId: selectedId });
     try {
         const response = await fetch(`/session/${selectedId}`, { method: 'DELETE' });
         if (!response.ok && response.status !== 404) {
@@ -1856,22 +2511,17 @@ async function clearSavedSession() {
         }
     } catch (error) {
         console.error('Error clearing saved session:', error);
-        logUiEvent('session.delete.error', { sessionId: selectedId, message: error.message });
         alert('Unable to clear the saved session right now. Please try again.');
         return;
     }
 
     if (localStorage.getItem('interviewSessionId') === selectedId) {
         localStorage.removeItem('interviewSessionId');
-        localStorage.removeItem('interviewSessionName');
     }
-    removeSavedSession(selectedId);
-    invalidateRemoteSessionsCache();
-    updateResumeControlsVisibility({ forceSync: true });
+    updateResumeControlsVisibility();
     if (state.sessionId === selectedId) {
         handleRestartInterview();
     }
-    logUiEvent('session.delete.success', { sessionId: selectedId });
 }
 
 // Handle document upload
@@ -1895,12 +2545,6 @@ async function handleDocumentUpload(e) {
         alert('Please upload a job description file or paste the job description text.');
         return;
     }
-
-    logUiEvent('session.create.start', {
-        resumeProvided: Boolean(resumeFile),
-        jobFileProvided: Boolean(jobFile),
-        jobTextProvided: Boolean(jobText),
-    });
 
     // Show loading section
     uploadSection.classList.add('hidden');
@@ -1929,22 +2573,13 @@ async function handleDocumentUpload(e) {
         
         const data = await response.json();
         state.sessionId = data.session_id;
-        state.sessionName = data.name || null;
         localStorage.setItem('interviewSessionId', state.sessionId);
-        try { localStorage.setItem('interviewSessionName', state.sessionName || ''); } catch (e) {}
-        upsertSavedSession({ id: state.sessionId, name: state.sessionName });
-        invalidateRemoteSessionsCache();
-        updateResumeControlsVisibility({ forceSync: true });
-        if (sessionNameEl) {
-            sessionNameEl.textContent = state.sessionName || `Session ${String(state.sessionId).slice(0, 8)}`;
-        }
+        updateRememberAvailability();
+        updateResumeControlsVisibility();
+        await loadSessionDocuments(state.sessionId).catch(() => {});
         
         // Generate questions
         await generateQuestions();
-        logUiEvent('session.create.success', {
-            sessionId: state.sessionId,
-            name: state.sessionName,
-        });
 
         // Show interview section
         loadingSection.classList.add('hidden');
@@ -1955,7 +2590,6 @@ async function handleDocumentUpload(e) {
         
     } catch (error) {
         console.error('Error:', error);
-        logUiEvent('session.create.error', { message: error.message });
         alert('Error: ' + error.message);
         
         // Go back to upload section
@@ -1988,11 +2622,9 @@ async function generateQuestions() {
         updateVoiceStatus('Ready for voice coaching', 'idle');
         clearVoiceTranscript();
         updateQuestionPosition();
-        logUiEvent('questions.generate.success', { count: Array.isArray(state.questions) ? state.questions.length : 0 });
-
+        
     } catch (error) {
         console.error('Error generating questions:', error);
-        logUiEvent('questions.generate.error', { message: error.message });
         throw error;
     }
 }
@@ -2009,29 +2641,18 @@ function displayQuestion(index) {
         const prevIdx = state.currentQuestionIndex;
         if (Number.isInteger(prevIdx)) {
             const t = state.voice.transcriptsByIndex[prevIdx];
-            if (t) {
-                const persistedByIndex = state.voice.persistedByIndex || (state.voice.persistedByIndex = {});
-                if (t !== persistedByIndex[prevIdx]) {
-                    persistUserTranscript(prevIdx, t, { source: state.voice.lastUserTranscriptSource || 'navigation' })
-                        .then((response) => {
-                            if (response && response.ok === false) {
-                                throw new Error(`HTTP ${response.status}`);
-                            }
-                            persistedByIndex[prevIdx] = t;
-                        })
-                        .catch((err) => console.debug('Transcript persistence on navigation failed:', err));
-                }
+            if (t && state.sessionId) {
+                fetch(`/session/${state.sessionId}/voice-transcript`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ question_index: prevIdx, text: t })
+                }).catch(() => {});
             }
         }
     } catch (_) {}
 
     state.currentQuestionIndex = index;
     const question = state.questions[index];
-    logUiEvent('question.show', { index, question });
-    if (state.voice) {
-        state.voice.userStreamingMessage = null;
-        state.voice.userTranscriptBuffer = '';
-    }
     
     currentQuestion.textContent = question;
     answerInput.value = '';
@@ -2047,6 +2668,7 @@ function displayQuestion(index) {
         exampleQuestion.classList.add('hidden');
     }
     refreshSwitcherList();
+    buildQuestionRail();
 }
 
 function updateQuestionPosition() {
@@ -2139,10 +2761,6 @@ function displayFeedback(evaluation) {
     document.getElementById('interview-container').classList.add('hidden');
     
     console.log("Received evaluation:", evaluation);
-    logUiEvent('feedback.show', {
-        score: evaluation && typeof evaluation.score === 'number' ? evaluation.score : null,
-        index: state.currentQuestionIndex,
-    });
     
     // Set feedback values
     scoreValue.textContent = `${evaluation.score}/10`;
@@ -2189,8 +2807,7 @@ function displayFeedback(evaluation) {
             fetch(`/session/${state.sessionId}`)
                 .then(r => (r.ok ? r.json() : Promise.reject()))
                 .then(data => {
-                    const userMap = data.voice_user_text || {};
-                    const vt = readTranscriptValue(userMap, idx) || readTranscriptValue(data.voice_transcripts || {}, idx);
+                    const vt = (data.voice_transcripts && (data.voice_transcripts[String(idx)] || data.voice_transcripts[idx])) || '';
                     if (vt) {
                         if (feedbackUserTranscriptWrap) feedbackUserTranscriptWrap.classList.remove('hidden');
                         if (feedbackUserTranscript) feedbackUserTranscript.textContent = vt;
@@ -2198,10 +2815,10 @@ function displayFeedback(evaluation) {
                         feedbackUserTranscriptWrap.classList.add('hidden');
                     }
 
-                    const coach = readTranscriptValue(data.voice_agent_text || {}, idx);
+                    const coach = (data.voice_agent_text && (data.voice_agent_text[String(idx)] || data.voice_agent_text[idx])) || '';
                     if (coach) {
                         if (feedbackCoachVoiceWrap) feedbackCoachVoiceWrap.classList.remove('hidden');
-                        if (feedbackCoachVoice) feedbackCoachVoice.textContent = coach;
+                        displayCoachFeedback(coach);
                     } else if (feedbackCoachVoiceWrap) {
                         feedbackCoachVoiceWrap.classList.add('hidden');
                     }
@@ -2295,11 +2912,59 @@ function displayExampleAnswer(answer) {
     updateQuestionPosition();
 }
 
+// Coach feedback formatting similar to Example Answer
+function buildCoachFeedbackMarkdown(raw, question) {
+    if (!raw || typeof raw !== 'string') return '';
+    const text = raw.trim();
+    const parts = { situation: '', task: '', action: '', result: '', impact: '' };
+    try {
+        const re = /(\b\d+\.\s*)?(situation|task|action|result|impact)\s*:\s*(.*?)(?=(?:\b\d+\.\s*)?(?:situation|task|action|result|impact)\s*:|$)/gims;
+        let m;
+        while ((m = re.exec(text)) !== null) {
+            const key = (m[2] || '').toLowerCase();
+            const value = (m[3] || '').trim();
+            if (parts.hasOwnProperty(key)) parts[key] = value;
+        }
+    } catch (_) {}
+
+    let refined = '';
+    const rIdx = text.toLowerCase().indexOf("here's a refined version:");
+    if (rIdx >= 0) {
+        const after = text.slice(rIdx + "here's a refined version:".length);
+        const tipBreak = after.toLowerCase().indexOf("here's a tip:");
+        refined = (tipBreak >= 0 ? after.slice(0, tipBreak) : after).trim();
+    }
+    let tip = '';
+    const tIdx = text.toLowerCase().indexOf("here's a tip:");
+    if (tIdx >= 0) tip = text.slice(tIdx + "here's a tip:".length).trim();
+
+    let md = '## Coach Feedback\n\n';
+    if (question) md += `Question: ${question}\n\n`;
+    if (refined) md += refined + "\n\n";
+    ['situation','task','action','result','impact'].forEach((k) => {
+        if (parts[k]) {
+            const label = k.charAt(0).toUpperCase() + k.slice(1);
+            md += `**${label}:** ${parts[k]}\n`;
+        }
+    });
+    if (tip) md += `\n**Tip:** ${tip}\n`;
+    return md.trim();
+}
+
+function displayCoachFeedback(raw) {
+    if (!feedbackCoachVoice) return;
+    const q = state.questions && state.questions[state.currentQuestionIndex];
+    const md = buildCoachFeedbackMarkdown(raw, q || '');
+    if (!md) { feedbackCoachVoice.textContent = raw || ''; return; }
+    if (typeof showdown === 'undefined') { feedbackCoachVoice.textContent = md; return; }
+    const converter = new showdown.Converter();
+    feedbackCoachVoice.innerHTML = converter.makeHtml(md);
+}
+
 // Handle getting example answer
 async function handleGetExample() {
     try {
         const question = state.questions[state.currentQuestionIndex];
-        logUiEvent('question.example.request', { index: state.currentQuestionIndex });
         
         // Get example answer
         const response = await fetch('/generate-example-answer', {
@@ -2325,7 +2990,6 @@ async function handleGetExample() {
         
         // Set example answer
         displayExampleAnswer(data.answer);
-        logUiEvent('question.example.success', { index: state.currentQuestionIndex });
         
         // Show example section
         exampleSection.classList.remove('hidden');
@@ -2333,7 +2997,6 @@ async function handleGetExample() {
         
     } catch (error) {
         console.error('Error:', error);
-        logUiEvent('question.example.error', { message: error.message });
         alert('Error: ' + error.message);
     }
 }
@@ -2342,18 +3005,9 @@ async function handleGetExample() {
 function handleNextQuestion() {
     // Move to next question or summary
     if (state.currentQuestionIndex >= state.questions.length - 1) {
-        logUiEvent('question.advance', {
-            from: state.currentQuestionIndex,
-            to: 'summary',
-        });
         displaySummary();
     } else {
-        const nextIndex = state.currentQuestionIndex + 1;
-        logUiEvent('question.advance', {
-            from: state.currentQuestionIndex,
-            to: nextIndex,
-        });
-        displayQuestion(nextIndex);
+        displayQuestion(state.currentQuestionIndex + 1);
     }
 }
 
@@ -2362,19 +3016,13 @@ function displaySummary() {
     // Persist transcript for current question if any
     try {
         const currIdx = state.currentQuestionIndex;
-        if (Number.isInteger(currIdx)) {
-            const t = state.voice.transcriptsByIndex[currIdx];
-            const persistedByIndex = state.voice.persistedByIndex || (state.voice.persistedByIndex = {});
-            if (t && persistedByIndex[currIdx] !== t) {
-                persistUserTranscript(currIdx, t, { source: state.voice.lastUserTranscriptSource || 'summary' })
-                    .then((response) => {
-                        if (response && response.ok === false) {
-                            throw new Error(`HTTP ${response.status}`);
-                        }
-                        persistedByIndex[currIdx] = t;
-                    })
-                    .catch((err) => console.debug('Transcript persistence before summary failed:', err));
-            }
+        const t = state.voice.transcriptsByIndex[currIdx];
+        if (t && state.sessionId) {
+            fetch(`/session/${state.sessionId}/voice-transcript`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ question_index: currIdx, text: t })
+            }).catch(() => {});
         }
     } catch (_) {}
 
@@ -2390,7 +3038,7 @@ function displaySummary() {
     }
     
     // Calculate average score
-    const totalScore = state.evaluations.reduce((sum, eval) => sum + (eval.score || 0), 0);
+    const totalScore = state.evaluations.reduce((sum, ev) => sum + (ev.score || 0), 0);
     const evaluationCount = state.evaluations.length;
     const avgScore = evaluationCount > 0 ? totalScore / evaluationCount : 0;
     
@@ -2411,15 +3059,15 @@ function displaySummary() {
     const strengths = new Set();
     const improvements = new Set();
     
-    state.evaluations.forEach(eval => {
-        if (eval.strengths) {
-            strengths.add(Array.isArray(eval.strengths) ? eval.strengths.join(', ') : eval.strengths);
+    state.evaluations.forEach(ev => {
+        if (ev.strengths) {
+            strengths.add(Array.isArray(ev.strengths) ? ev.strengths.join(', ') : ev.strengths);
         }
-        if (eval.weaknesses) {
-            improvements.add(Array.isArray(eval.weaknesses) ? eval.weaknesses.join(', ') : eval.weaknesses);
+        if (ev.weaknesses) {
+            improvements.add(Array.isArray(ev.weaknesses) ? ev.weaknesses.join(', ') : ev.weaknesses);
         }
-        if (eval.improvements && !eval.weaknesses) {
-            improvements.add(Array.isArray(eval.improvements) ? eval.improvements.join(', ') : eval.improvements);
+        if (ev.improvements && !ev.weaknesses) {
+            improvements.add(Array.isArray(ev.improvements) ? ev.improvements.join(', ') : ev.improvements);
         }
     });
     
@@ -2435,12 +3083,8 @@ function displaySummary() {
         li.textContent = improvement;
         overallImprovements.appendChild(li);
     });
-
+    
     // Show summary section
-    logUiEvent('summary.show', {
-        evaluations: evaluationCount,
-        averageScore: evaluationCount > 0 ? Number(avgScore.toFixed(2)) : null,
-    });
     summarySection.classList.remove('hidden');
     updateQuestionPosition();
     buildPerQuestionCards();
@@ -2456,7 +3100,6 @@ function buildPerQuestionCards() {
         .then(data => {
             const questions = data.questions || [];
             const evals = (data.per_question && data.per_question.length) ? data.per_question : (data.evaluations || []);
-            const userTexts = data.voice_user_text || {};
             const transcripts = data.voice_transcripts || {};
             const coachTexts = data.voice_agent_text || {};
             cardsHost.innerHTML = '';
@@ -2468,7 +3111,7 @@ function buildPerQuestionCards() {
                 const weaknesses = Array.isArray(ev.weaknesses) ? ev.weaknesses : (ev.weaknesses ? [ev.weaknesses] : []);
                 const why = ev.why_asked || '';
                 const example = ev.example_improvement || '';
-                const t = readTranscriptValue(userTexts, i) || readTranscriptValue(transcripts, i);
+                const t = transcripts[String(i)] || '';
 
                 const card = document.createElement('div');
                 card.className = 'p-4 border border-gray-200 rounded-lg bg-white';
@@ -2515,11 +3158,18 @@ function buildPerQuestionCards() {
                     card.appendChild(tr);
                 }
 
-                const coach = readTranscriptValue(coachTexts, i);
+                const coach = coachTexts[String(i)] || '';
                 if (coach) {
                     const cf = document.createElement('details');
                     cf.className = 'mb-1';
-                    cf.innerHTML = `<summary class="cursor-pointer text-sm text-gray-700">Coach feedback (voice)</summary><pre class="mt-2 whitespace-pre-wrap text-sm text-gray-800">${escapeHtml(coach)}</pre>`;
+                    const md = buildCoachFeedbackMarkdown(coach, q || '');
+                    if (typeof showdown !== 'undefined' && md) {
+                        const conv = new showdown.Converter();
+                        const html = conv.makeHtml(md);
+                        cf.innerHTML = `<summary class="cursor-pointer text-sm text-gray-700">Coach feedback (voice)</summary><div class=\"mt-2 prose prose-indigo max-w-none text-sm text-gray-800\">${html}</div>`;
+                    } else {
+                        cf.innerHTML = `<summary class=\"cursor-pointer text-sm text-gray-700\">Coach feedback (voice)</summary><pre class=\"mt-2 whitespace-pre-wrap text-sm text-gray-800\">${escapeHtml(coach)}</pre>`;
+                    }
                     card.appendChild(cf);
                 }
 
@@ -2547,6 +3197,9 @@ function handleRestartInterview() {
 
     // Reset state
     state = createInitialState();
+    if (coachPersonaSelect) coachPersonaSelect.value = state.coachPersona || 'discovery';
+    if (agentNameInput) agentNameInput.value = state.agentName || 'Coach';
+    updateRememberAvailability();
     
     // Hide sections
     interviewSection.classList.add('hidden');
@@ -2566,3 +3219,164 @@ function handleRestartInterview() {
     // Show upload section
     uploadSection.classList.remove('hidden');
 }
+
+// Additional UX helpers per wireframes
+function startNewInterviewFlow() {
+    try { stopVoiceInterview({ silent: true }); } catch (_) {}
+    state = createInitialState();
+    if (coachPersonaSelect) coachPersonaSelect.value = state.coachPersona || 'discovery';
+    if (agentNameInput) agentNameInput.value = state.agentName || 'Coach';
+    updateRememberAvailability();
+    localStorage.removeItem('interviewSessionId');
+    if (interviewSection) interviewSection.classList.add('hidden');
+    if (summarySection) summarySection.classList.add('hidden');
+    if (uploadSection) uploadSection.classList.remove('hidden');
+    updateResumeControlsVisibility();
+}
+
+function toggleMuteVoice() {
+    if (!state || !state.voice || !state.voice.localStream) return;
+    const tracks = state.voice.localStream.getAudioTracks();
+    const currentlyEnabled = tracks.some(t => t.enabled);
+    tracks.forEach(t => (t.enabled = !currentlyEnabled));
+    if (muteVoiceBtn) muteVoiceBtn.textContent = currentlyEnabled ? 'Unmute' : 'Mute';
+}
+
+function buildQuestionRail() {
+    const host = questionRailList;
+    const hostDrawer = questionDrawerList;
+    if (!state || !Array.isArray(state.questions)) return;
+    const renderInto = (ul) => {
+        if (!ul) return;
+        ul.innerHTML = '';
+        state.questions.forEach((q, i) => {
+            const li = document.createElement('li');
+            const answered = Array.isArray(state.answers) && state.answers.some(a => a && a.question === q);
+            const hasTranscript = !!(state.voice && state.voice.transcriptsByIndex && state.voice.transcriptsByIndex[i]);
+            const flagged = !!(state.reviewFlags && state.reviewFlags[i]);
+            const classes = ['flex','items-center','justify-between','px-2','py-1','rounded-md','cursor-pointer'];
+            if (i === state.currentQuestionIndex) classes.push('bg-indigo-50','text-indigo-700');
+            li.className = classes.join(' ');
+            const span = document.createElement('span');
+            span.textContent = `${i+1}. ${q}`;
+            span.className = 'truncate';
+            const badge = document.createElement('span');
+            badge.textContent = flagged ? 'Review' : (answered ? 'Answered' : (hasTranscript ? 'In progress' : 'Not started'));
+            badge.className = 'ml-2 text-xs text-gray-500';
+            li.appendChild(span); li.appendChild(badge);
+            li.addEventListener('click', () => {
+                displayQuestion(i);
+                if (questionDrawer) questionDrawer.classList.add('hidden');
+            });
+            ul.appendChild(li);
+        });
+        const progressMini = document.getElementById('progress-mini');
+        if (progressMini) {
+            const answeredCount = state.answers.length || 0;
+            progressMini.textContent = `${answeredCount}/${state.questions.length}`;
+        }
+    };
+    renderInto(host);
+    renderInto(hostDrawer);
+}
+
+function toggleMarkForReview() {
+    const idx = state.currentQuestionIndex;
+    if (!Number.isInteger(idx)) return;
+    state.reviewFlags[idx] = !state.reviewFlags[idx];
+    buildQuestionRail();
+}
+
+async function refreshSessionsModalList(filter) {
+    try {
+        const res = await fetch('/sessions');
+        if (!res.ok) throw new Error('Failed to load sessions');
+        const items = await res.json();
+        if (sessionsModalSelect) {
+            sessionsModalSelect.innerHTML = '';
+            const term = String(filter || '').toLowerCase();
+            (items || []).filter(it => !term || String(it.name||'').toLowerCase().includes(term)).forEach(item => {
+                const opt = document.createElement('option');
+                opt.value = item.id; opt.textContent = item.name || `Session ${String(item.id).slice(0,8)}`;
+                sessionsModalSelect.appendChild(opt);
+            });
+        }
+    } catch (err) {
+        console.debug('Sessions modal list failed', err);
+        if (sessionsModalSelect) sessionsModalSelect.innerHTML = '';
+    }
+}
+
+function syncVoiceSettingsDrawer() {
+    if (!state || !state.voice) return;
+    if (toggleBrowserAsr2) toggleBrowserAsr2.checked = !!(state.voice.config && state.voice.config.useBrowserAsr);
+    if (toggleShowMetadata2) toggleShowMetadata2.checked = !!(state.voice.config && state.voice.config.showMetadata);
+    if (coachLevelSelect && coachLevelSelect2) coachLevelSelect2.value = coachLevelSelect.value;
+    // Voices population handled by populateVoiceSettingsDrawer()
+}
+
+async function populateVoiceSettingsDrawer() {
+    if (voiceSelect2Status) {
+        voiceSelect2Status.textContent = 'Loading voices…';
+        voiceSelect2Status.className = 'text-xs text-gray-500';
+    }
+    if (voiceSelect2Retry) voiceSelect2Retry.classList.add('hidden');
+    try {
+        const voices = await ensureVoicesCatalog();
+        if (voiceSelect2) {
+            voiceSelect2.innerHTML = '';
+            if (voices.length === 0) {
+                const opt = document.createElement('option');
+                opt.value = '';
+                opt.textContent = 'No voices available';
+                voiceSelect2.appendChild(opt);
+            } else {
+                voices.forEach(v => {
+                    const o = document.createElement('option');
+                    o.value = v.id;
+                    o.textContent = v.label || v.id;
+                    if (v.preview_url) o.dataset.previewUrl = v.preview_url;
+                    voiceSelect2.appendChild(o);
+                });
+                // default to main select selection if any
+                if (voiceSelect && voiceSelect.value) voiceSelect2.value = voiceSelect.value;
+            }
+        }
+        syncVoiceSettingsDrawer();
+        if (voiceSelect2Status) voiceSelect2Status.textContent = '';
+    } catch (err) {
+        if (voiceSelect2Status) {
+            voiceSelect2Status.textContent = 'Failed to load voices.';
+            voiceSelect2Status.className = 'text-xs text-rose-600';
+        }
+        if (voiceSelect2Retry) {
+            voiceSelect2Retry.classList.remove('hidden');
+            voiceSelect2Retry.onclick = async () => {
+                await populateVoiceSettingsDrawer();
+            };
+        }
+    }
+}
+
+// Keyboard shortcuts
+document.addEventListener('keydown', (e) => {
+    if (!state || !state.questions || state.questions.length === 0) return;
+    if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
+    const k = e.key.toLowerCase();
+    if (k === 'j' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        handleNextQuestion();
+    } else if (k === 'k' || e.key === 'ArrowLeft') {
+        e.preventDefault();
+        if (state.currentQuestionIndex > 0) displayQuestion(state.currentQuestionIndex - 1);
+    } else if (k === 'v') {
+        e.preventDefault();
+        if (state.voice && state.voice.peer) { stopVoiceInterview(); } else { startVoiceInterview(); }
+    } else if (k === 'm') {
+        e.preventDefault(); toggleMuteVoice();
+    } else if (k === 'e') {
+        e.preventDefault(); exportFullTranscript();
+    } else if (k === 'g') {
+        e.preventDefault(); buildQuestionRail(); if (questionDrawer) questionDrawer.classList.remove('hidden');
+    }
+});
